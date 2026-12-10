@@ -145,6 +145,13 @@ PUBLISHER_BY_HOST = {
     "theguru.co.kr": "더구루",
     "journalist.or.kr": "한국기자협회",
     "inews24.com": "아이뉴스24",
+    "tfmedia.co.kr": "조세금융신문",
+    "medigatenews.com": "메디게이트뉴스",
+    "jibs.co.kr": "JIBS",
+    "kado.net": "강원도민일보",
+    "kr.people.com.cn": "인민망 한국어판",
+    "cfnews.kr": "유교신문",
+    "jumpball.co.kr": "점프볼",
 }
 
 UA = (
@@ -206,7 +213,7 @@ def similarity(a, b):
 
 def is_naver_news_url(url):
     host = (urlparse(url).hostname or "").lower()
-    return "naver.com" in host and ("news" in host or "n.news" in host)
+    return host == "news.naver.com" or host.endswith(".news.naver.com")
 
 
 def parse_pubdate(value):
@@ -437,6 +444,8 @@ PUBLISHER_BODY_SELECTORS = {
     # malformed HTML can wrap the real article text in an outer <p>
     # below the verified article_txt_container.
     "jjan.kr": (".article_txt_container", "#amp_article"),
+    # Verified two 2026-12-08 articles: caption-only extraction hid full body.
+    "newsprime.co.kr": ("#news_body_area",),
 }
 
 # For these precisely verified article containers, an article without our
@@ -444,7 +453,7 @@ PUBLISHER_BODY_SELECTORS = {
 # It will be correctly classified later as PHRASE_NOT_FOUND instead of
 # being falsely reported as a parser failure.
 CONFIRMED_ARTICLE_CONTAINER_DOMAINS = frozenset((
-    "kbmaeil.com", "news2day.co.kr", "jjan.kr",
+    "kbmaeil.com", "news2day.co.kr", "jjan.kr", "newsprime.co.kr",
 ))
 
 
@@ -548,7 +557,7 @@ def clean_structured_fragment(value):
     return text
 
 
-def extract_paragraphs(container):
+def extract_paragraphs(container, prefer_full_text=False):
     if not container:
         return []
 
@@ -563,7 +572,7 @@ def extract_paragraphs(container):
         for text in segments:
             if len(text) >= 20 and text not in paras:
                 paras.append(text)
-    if any(contains_target_phrase(p) for p in paras):
+    if not prefer_full_text and any(contains_target_phrase(p) for p in paras):
         return paras
 
     raw = container.get_text("\n", strip=True)
@@ -743,6 +752,12 @@ def parse_original(url):
             soup, "og:site_name", "application-name", "publisher"
         )
         result["publisher"] = normalize_publisher(publisher_raw, host)
+        # Naver Sports is a distributor, not the publisher. Only the verified
+        # provider code 065 (Jumpball) is resolved, never the entire platform.
+        if (host == "m.sports.naver.com" and
+                re.fullmatch(r"/[a-z0-9_-]+/article/065/[0-9]+/?", urlparse(r.url).path) and
+                result["publisher"] in ("", "네이버 스포츠", "네이버스포츠", host)):
+            result["publisher"] = "점프볼"
         result["reporters"] = infer_reporters(soup, data, result["publisher"], host)
         result["published_at"] = clean_text(
             data.get("datePublished")
@@ -759,7 +774,10 @@ def parse_original(url):
             result["category_original"] = ""
 
         container = choose_body_container(soup, host)
-        paragraphs = extract_paragraphs(container)
+        # Prime uses BR/text nodes for article copy and a P for image captions.
+        # A matching caption must not short-circuit extraction of the full body.
+        prime_body = (host == "newsprime.co.kr" or host.endswith(".newsprime.co.kr")) and container is not None and container.get("id") == "news_body_area"
+        paragraphs = extract_paragraphs(container, prefer_full_text=True) if prime_body else extract_paragraphs(container)
 
         if not any(contains_target_phrase(p) for p in paragraphs):
             article_body = clean_text(data.get("articleBody"))
@@ -960,7 +978,12 @@ def collect_target_candidates(client_id, client_secret, target_date, max_article
             # Same published URL may appear in both search responses.
             key = canonical_article_url(item.get("original_url") or item.get("naver_url"))
             if key:
-                by_url.setdefault(key, item)
+                prior = by_url.setdefault(key, item)
+                # Some search expressions return a syndicated Naver copy and
+                # others only the publisher URL. Keep the verified copy for
+                # the same canonical article instead of discarding it.
+                if not prior.get("naver_url") and item.get("naver_url") and is_naver_news_url(item["naver_url"]):
+                    prior["naver_url"] = item["naver_url"]
     candidates = sorted(
         by_url.values(), key=lambda row: row["api_pubdate"], reverse=True
     )
