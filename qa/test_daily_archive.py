@@ -65,6 +65,17 @@ class TestArchive(unittest.TestCase):
             {"publisher_original":"www.theguru.co.kr"},
             {"www.theguru.co.kr":"특별 표시명"}),"특별 표시명")
 
+    def test_december_publisher_source_and_platform_identity(self):
+        for raw,label in (("www.tfmedia.co.kr","조세금융신문"),
+                          ("www.medigatenews.com","메디게이트뉴스"),
+                          ("www.jibs.co.kr","JIBS")):
+            self.assertEqual(ns["display_name"]({"publisher_original":raw},{}),label)
+        article={"publisher_original":"m.sports.naver.com",
+                 "original_url":"https://m.sports.naver.com/basketball/article/065/0000305485"}
+        self.assertEqual(ns["display_name"](article,{}),"점프볼")
+        self.assertEqual(article["publisher_original"],"m.sports.naver.com")
+        article["original_url"]=article["original_url"].replace("/065/","/999/")
+        self.assertEqual(ns["display_name"](article,{}),"m.sports.naver.com")
     def test_count_both_phrases_independently(self):
         article={"phrase_counts":{"취재를 종합하면":2,"본지 취재 결과":1}}
         expected={"취재를 종합하면":2,"본지 취재 결과":1,

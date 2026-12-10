@@ -12,7 +12,7 @@ import re
 import time
 import random
 from datetime import datetime, timedelta, date
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 from article_identity import canonical_article_url, unique_articles
 from zoneinfo import ZoneInfo
 
@@ -115,11 +115,23 @@ PUBLISHER_DISPLAY_BY_DOMAIN={
     "theguru.co.kr": "더구루",
     "journalist.or.kr": "한국기자협회",
     "inews24.com": "아이뉴스24",
+    "tfmedia.co.kr": "조세금융신문",
+    "medigatenews.com": "메디게이트뉴스",
+    "jibs.co.kr": "JIBS",
+    "kado.net": "강원도민일보",
+    "kr.people.com.cn": "인민망 한국어판",
+    "cfnews.kr": "유교신문",
+    "jumpball.co.kr": "점프볼",
+    "news1.kr": "뉴스1",
 }
 
 def display_name(article,aliases):
     name=basename(article)
     if name in aliases:return aliases[name]
+    if name.casefold() in ("m.sports.naver.com", "네이버 스포츠", "네이버스포츠", "미확인"):
+        parsed=urlparse(article.get("original_url") or article.get("naver_url") or "")
+        if parsed.hostname=="m.sports.naver.com" and re.fullmatch(r"/[a-z0-9_-]+/article/065/[0-9]+/?",parsed.path):
+            return aliases.get("m.sports.naver.com/065") or "점프볼"
     domain=name.casefold().removeprefix("www.")
     for publisher_host, publisher_label in PUBLISHER_DISPLAY_BY_DOMAIN.items():
         if domain==publisher_host or domain.endswith("."+publisher_host):
@@ -254,6 +266,79 @@ def archive_body(article,db):
         "archive_version":ARCHIVE_VERSION,
     },merge=True)
     return "수집 실패","","수집 실패",reason,checked
+
+def repair_known_prime_short_bodies(articles, db):
+    """Repair only two verified caption-only accepted documents, preserving provenance.
+
+    The legacy parser captured the figure caption (100/114 chars) but not
+    the rest of the public article. Never create an article or overwrite a
+    successful archive. Retain the former body and analysis in a repair
+    snapshot; recalculate expression features from the recovered full body.
+    """
+    targets = {
+        "41e7766eb935ddfbf25c7261afe70911": "758236",
+        "471ecfcb196a4a3043641f06759be244": "758182",
+    }
+    repaired = 0
+    for article in articles:
+        number = targets.get(article.get("id"))
+        old = article.get("body_text_private") or ""
+        if (number is None or article.get("_date") != "2026-12-08"
+                or article.get("status") != "accepted"
+                or article.get("content_basis") != "ORIGINAL"
+                or article.get("archive_body_status") == "수집 성공"
+                or not isinstance(old, str) or not 0 < len(old.strip()) < 140
+                or article.get("body_repair_20261210_previous")):
+            continue
+        url = article.get("original_url") or ""
+        parsed = urlparse(url)
+        if (parsed.hostname != "www.newsprime.co.kr"
+                or parsed.path not in ("/news/article.html", "/news/article/")
+                or parse_qs(parsed.query).get("no") != [number]):
+            continue
+        result = parser.parse_original(url)
+        final_url = urlparse(result.get("final_url") or "")
+        body = (result.get("body") or "").strip()
+        title = article.get("title_resolved") or article.get("api_title") or ""
+        title_match = parser.similarity(title, result.get("title") or "")
+        good, _reason = body_quality(result)
+        if (not good or len(body) < 500 or result.get("status_code") != 200
+                or result.get("error") or not title_match or title_match < 0.80
+                or final_url.scheme != "https" or final_url.hostname != "www.newsprime.co.kr"
+                or final_url.path not in ("/news/article.html", "/news/article/")
+                or parse_qs(final_url.query).get("no") != [number]):
+            print("PRIME_REPAIR_NOT_VERIFIED", article["id"], flush=True)
+            continue
+        checked = datetime.now(KST).isoformat()
+        counts = parser.target_phrase_counts(body)
+        expressions = parser.secondary_counts(body)
+        changes = {
+            "body_text_private": body,
+            "phrase_counts": counts,
+            "phrase_count": sum(counts.values()),
+            "phrase_contexts": result.get("phrase_contexts") or [],
+            "secondary_expressions": expressions,
+            "subjectless_type_counts": parser.subjectless_type_counts(body, expressions),
+            **parser.subjectless_candidate_fields(body),
+            "archive_body_text": body,
+            "archive_body_source": "원문",
+            "archive_body_status": "수집 성공",
+            "archive_body_error": "",
+            "archive_body_checked_at": checked,
+            "archive_body_provenance": "verified_prime_body_repair_20261210",
+            "archive_version": ARCHIVE_VERSION,
+            "body_repair_20261210_at": checked,
+        }
+        changes["body_repair_20261210_previous"] = {
+            key: article[key] for key in changes if key in article
+        }
+        db.collection("articles").document(article["id"]).update(changes)
+        article.update(changes)
+        repaired += 1
+        print("PRIME_REPAIRED", article["id"], "old_chars", len(old),
+              "new_chars", len(body), "target_phrases", sum(counts.values()), flush=True)
+    return repaired
+
 
 def scan_articles(db,dates):
     start=min(dates)
@@ -629,7 +714,12 @@ def ranking_source_name(article):
     raw = article.get("publisher_original")
     if not raw:
         raw = (urlparse(article.get("original_url") or "").hostname or "").lower().removeprefix("www.")
-    return re.sub(r"\s+", " ", str(raw or "")).strip() or "미확인"
+    raw = re.sub(r"\s+", " ", str(raw or "")).strip() or "미확인"
+    if raw.casefold() in ("m.sports.naver.com", "네이버 스포츠", "네이버스포츠", "미확인"):
+        parsed=urlparse(article.get("original_url") or article.get("naver_url") or "")
+        if parsed.hostname=="m.sports.naver.com" and re.fullmatch(r"/[a-z0-9_-]+/article/065/[0-9]+/?",parsed.path):
+            return "m.sports.naver.com/065"
+    return raw
 
 
 def publish_daily_ranking_summaries(db, articles, dates, checked_at):
@@ -700,6 +790,7 @@ def main():
         print(json.dumps({"mode":"logs","rows_written":written,"runs":len(run_rows["30분 수집 로그"])}))
         return
     raw=scan_articles(DB,dates)
+    repair_known_prime_short_bodies(raw,DB)
     aliases_doc=DB.collection("site_config").document("publisher_aliases").get()
     aliases=(aliases_doc.to_dict() or {}).get("aliases",{}) if aliases_doc.exists else {}
     out,count=collect_rows(raw,aliases,now_iso,MAX_ARTICLE_FETCH)

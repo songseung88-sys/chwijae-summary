@@ -161,6 +161,28 @@ class PublisherSiteRecovery(unittest.TestCase):
         self.assertEqual(result["phrase_count"],0)
         self.assertEqual(result["error"],"PHRASE_NOT_FOUND")
 
+    def test_prime_caption_does_not_hide_br_separated_full_body(self):
+        url="https://www.newsprime.co.kr/news/article/?no=758236"
+        caption="본지 취재에 따르면 공개된 사진 설명입니다. " * 3
+        body="기업은 추가 사업을 검토하는 것으로 알려졌다. " * 20
+        html="<div id='news_body_area'><p>"+caption+"</p>"+body+"<br>"+body+"</div>"
+        with patch.object(c.session,"get",return_value=FakeResponse(200,url,html)):
+            result=c.parse_original(url)
+        self.assertGreater(len(result["body"]),500)
+        self.assertIn("추가 사업",result["body"])
+        self.assertEqual(result["phrase_count"],3)
+
+    def test_naver_sports_provider_not_platform(self):
+        url="https://m.sports.naver.com/basketball/article/065/0000305485"
+        html="<article><p>"+BP_TEXT+"</p></article>"
+        with patch.object(c.session,"get",return_value=FakeResponse(200,url,html)):
+            self.assertEqual(c.parse_original(url)["publisher"],"점프볼")
+        unknown=url.replace("/065/","/999/")
+        with patch.object(c.session,"get",return_value=FakeResponse(200,unknown,html)):
+            self.assertNotEqual(c.parse_original(unknown)["publisher"],"점프볼")
+        self.assertFalse(c.is_naver_news_url("https://n.news.naver.com.evil.example/article/065/1"))
+        self.assertTrue(c.is_naver_news_url("https://n.news.naver.com/mnews/article/001/1"))
+
     def test_script_and_meta_not_treated_as_body(self):
         html=("<html><head><script>"+KBSM_TEXT+"</script>"+
               "<meta itemprop='articleBody' content='"+KBSM_TEXT+"'></head><body></body></html>")

@@ -243,6 +243,14 @@ PUBLISHER_DISPLAY_BY_DOMAIN = {
     "theguru.co.kr": "더구루",
     "journalist.or.kr": "한국기자협회",
     "inews24.com": "아이뉴스24",
+    "tfmedia.co.kr": "조세금융신문",
+    "medigatenews.com": "메디게이트뉴스",
+    "jibs.co.kr": "JIBS",
+    "kado.net": "강원도민일보",
+    "kr.people.com.cn": "인민망 한국어판",
+    "cfnews.kr": "유교신문",
+    "jumpball.co.kr": "점프볼",
+    "news1.kr": "뉴스1",
 }
 
 def normalize_publisher(value):
@@ -250,6 +258,8 @@ def normalize_publisher(value):
     name = re.sub(r"\s+", " ", str(value or "")).strip()
     if not name:
         return "미확인"
+    if name.casefold() == "m.sports.naver.com/065":
+        return "점프볼"
     domain=name.casefold().removeprefix("www.")
     for publisher_host, publisher_label in PUBLISHER_DISPLAY_BY_DOMAIN.items():
         if domain==publisher_host or domain.endswith("."+publisher_host):
@@ -281,6 +291,12 @@ def get_publisher_aliases():
 
 def publisher_display(article, aliases=None):
     raw = publisher_source_name(article)
+    if raw.casefold() in ("m.sports.naver.com", "네이버 스포츠", "네이버스포츠", "미확인"):
+        parsed = urlparse(article.get("original_url") or article.get("naver_url") or "")
+        if parsed.hostname == "m.sports.naver.com" and re.fullmatch(r"/[a-z0-9_-]+/article/065/[0-9]+/?", parsed.path):
+            return (aliases or {}).get(raw) or (aliases or {}).get("m.sports.naver.com/065") or "점프볼"
+    if raw.casefold() == "m.sports.naver.com/065":
+        return (aliases or {}).get(raw) or (aliases or {}).get("m.sports.naver.com") or "점프볼"
     default = normalize_publisher(raw)
     return (aliases or {}).get(raw) or default
 
