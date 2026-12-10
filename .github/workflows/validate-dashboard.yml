@@ -59,6 +59,9 @@ jobs:
           python -m unittest discover -s qa -p "test_archive_naver_priority.py" -v
           python -m unittest discover -s qa -p "test_archive_sheet_quota.py" -v
           python -m unittest discover -s qa -p "test_december_quality.py" -v
+          python -m unittest discover -s qa -p "test_archive_scheduler_migration.py" -v
+          python -m py_compile archive/bootstrap.py
+          bash -n infra/setup_archive_scheduler.sh
           python - <<'PY'
           from pathlib import Path
           archive=Path("archive/main.py").read_text()
