@@ -38,6 +38,14 @@ class TestPublisherNormalization(unittest.TestCase):
         self.assertEqual(normalize("theguru.co.kr.other.org"),"theguru.co.kr.other.org")
         self.assertEqual(normalize("unrelated-tvchosun.com"),"unrelated-tvchosun.com")
 
+    def test_december_labels(self):
+        self.assertEqual(normalize("www.tfmedia.co.kr"),"조세금융신문")
+        self.assertEqual(normalize("www.medigatenews.com"),"메디게이트뉴스")
+        self.assertEqual(normalize("www.jibs.co.kr"),"JIBS")
+        self.assertEqual(normalize("www.news1.kr"),"뉴스1")
+        self.assertEqual(normalize("m.sports.naver.com/065"),"점프볼")
+        self.assertEqual(normalize("m.sports.naver.com"),"m.sports.naver.com")
+
     def test_etoday_aliases(self):
         for raw in ("ETODAY", "etoday", "Etoday", "E-TODAY"):
             with self.subTest(raw=raw):
@@ -85,6 +93,14 @@ class DomainPublisherFallback(unittest.TestCase):
             "theguru.co.kr": "더구루",
             "journalist.or.kr": "한국기자협회",
             "inews24.com": "아이뉴스24",
+            "tfmedia.co.kr": "조세금융신문",
+            "medigatenews.com": "메디게이트뉴스",
+            "jibs.co.kr": "JIBS",
+            "kado.net": "강원도민일보",
+            "kr.people.com.cn": "인민망 한국어판",
+            "cfnews.kr": "유교신문",
+            "jumpball.co.kr": "점프볼",
+            "news1.kr": "뉴스1",
         }
         for filename, symbol in [
             ("collector/main.py", "PUBLISHER_BY_HOST"),
