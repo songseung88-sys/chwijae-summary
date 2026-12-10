@@ -2,6 +2,7 @@
 import ast
 import re
 import unittest
+from urllib.parse import urlparse
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -15,7 +16,7 @@ def load_targets(path,fn_names):
            any(isinstance(t,ast.Name) and t.id in names for t in n.targets)]
     nodes += [n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in fn_names]
     from collector.article_identity import canonical_article_url
-    ns={"re":re,"canonical_article_url":canonical_article_url}
+    ns={"re":re,"canonical_article_url":canonical_article_url,"urlparse":urlparse}
     exec(compile(ast.Module(body=nodes,type_ignores=[]),path,"exec"),ns)
     return ns
 
@@ -24,7 +25,7 @@ class TargetPhraseExpansion(unittest.TestCase):
     def setUpClass(cls):
         cls.collector=load_targets("collector/main.py",{"target_phrase_counts","contains_target_phrase",
                                                         "phrase_contexts","subjectless_type_counts",
-                                                        "collect_target_candidates"})
+                                                        "collect_target_candidates","is_naver_news_url"})
         cls.api=load_targets("api/main.py",{"target_counts_for_article"})
 
     def test_collector_api_rules_identical(self):
@@ -93,6 +94,17 @@ class TargetPhraseExpansion(unittest.TestCase):
         self.assertEqual(queries,list(q))
         self.assertEqual(len(entries),2)
         self.assertEqual(entries[0]["original_url"],"https://news.example/2")
+
+    def test_duplicate_search_preserves_verified_naver_copy(self):
+        q=self.collector["TARGET_SEARCH_QUERIES"]
+        original="https://www.idomin.com/news/articleView.html?idxno=1"
+        def fake(_id,_secret,_target,query):
+            return [{"original_url":original,"api_pubdate":"2026-12-10T10:00:00+09:00",
+                     "naver_url":("https://n.news.naver.com/mnews/article/001/1" if query==q[1] else "")}]
+        self.collector["fetch_candidates"]=fake
+        items,_=self.collector["collect_target_candidates"]("id","sec","2026-12-10",100)
+        self.assertEqual(len(items),1)
+        self.assertEqual(items[0]["naver_url"],"https://n.news.naver.com/mnews/article/001/1")
 
     def test_legacy_subjectless_subtype_not_inflated(self):
         collector=self.collector
