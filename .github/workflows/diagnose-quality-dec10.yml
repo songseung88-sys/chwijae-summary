@@ -1,0 +1,37 @@
+name: December 10 public article and archive scheduling diagnostic (read-only)
+on:
+  push:
+    branches: [diag/quality-20261210]
+    paths:
+      - ".github/workflows/diagnose-quality-dec10.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  public:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --quiet -r collector/requirements.txt
+      - run: python -m qa.probe_quality_dec10
+  cloud:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: chwijae-summary
+          workload_identity_provider: projects/761297976744/locations/global/workloadIdentityPools/github/providers/chwijae-summary
+          service_account: github-deployer@chwijae-summary.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Inspect scheduler configuration and recent execution metadata
+        run: |
+          gcloud scheduler jobs list --project=chwijae-summary --location=asia-northeast3 --format='table(name,schedule,timeZone,state)' || true
+          gcloud run jobs executions list --job=chwijae-daily-archive --project=chwijae-summary --region=asia-northeast3 --limit=45 --format='table(metadata.name,metadata.creationTimestamp,status.startTime,status.completionTime,status.succeededCount,status.failedCount)' || true
+          gcloud run jobs executions list --job=chwijae-collector --project=chwijae-summary --region=asia-northeast3 --limit=12 --format='table(metadata.name,metadata.creationTimestamp,status.startTime,status.completionTime,status.succeededCount,status.failedCount)' || true
+          gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="chwijae-daily-archive" AND timestamp>="2026-12-02T15:00:00Z" AND timestamp<"2026-12-04T15:00:00Z" AND severity>=ERROR' --project=chwijae-summary --limit=30 --format='table(timestamp,severity,resource.labels.execution_name)' || true
