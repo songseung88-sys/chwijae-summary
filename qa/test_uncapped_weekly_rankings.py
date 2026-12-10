@@ -83,6 +83,15 @@ class UncappedWeeklyRankings(unittest.TestCase):
         self.weekly = load("api/main.py",
                            "complete_weekly_rankings", self.api_env)
 
+    def test_provider_identity_retained_in_daily_summary(self):
+        day=date(2026,12,3)
+        a=article(day,"m.sports.naver.com","최창환")
+        a["original_url"]="https://m.sports.naver.com/basketball/article/065/0000305485"
+        self.publish(self.db,[a],[day],"time")
+        self.assertEqual(self.db.summaries[str(day)]["publisher_counts"],
+                         [{"publisher_original":"m.sports.naver.com/065","count":1}])
+        self.assertEqual(a["publisher_original"],"m.sports.naver.com")
+
     def test_more_than_1200_articles_and_first_day_retained(self):
         begin = date(2026, 11, 13)
         days = [begin + timedelta(days=i) for i in range(7)]
