@@ -127,6 +127,15 @@ class PublisherDisplayAliases(unittest.TestCase):
         self.assertEqual(Counter(
             ns["publisher_display"](a,{}) for a in group),{"아이뉴스24":2})
 
+    def test_sports_platform_provider_and_alias(self):
+        a={"publisher_original":"m.sports.naver.com",
+           "original_url":"https://m.sports.naver.com/basketball/article/065/0000305485"}
+        self.assertEqual(ns["publisher_display"](a,{}),"점프볼")
+        self.assertEqual(ns["publisher_display"](a,{"m.sports.naver.com":"맞춤 표시"}),"맞춤 표시")
+        self.assertEqual(ns["publisher_display"]({"publisher_original":"m.sports.naver.com/065"},{}),"점프볼")
+        a["original_url"]=a["original_url"].replace("/065/","/999/")
+        self.assertEqual(ns["publisher_display"](a,{}),"m.sports.naver.com")
+
     def test_reset_and_reject_invalid_input(self):
         update=ns["update_publisher_names"]
         update({"updates":[{"source":"KBS 뉴스","display_name":"KBS"}]},"secret")
