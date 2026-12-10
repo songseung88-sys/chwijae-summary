@@ -1,0 +1,62 @@
+name: Verify December 10 repaired public parsers (read-only)
+on:
+  push:
+    branches: [diag/verify-quality-dec10-fixed]
+    paths: [".github/workflows/verify-quality-dec10-fixed.yml"]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --quiet -r collector/requirements.txt
+      - name: Validate two complete public bodies and publisher code without DB writes
+        run: |
+          python - <<'PY'
+          import json
+          from collector import main as c
+          from urllib.parse import urlparse, parse_qs
+          cases=[
+            ("758236","에스와이, MS·아마존 이어 글로벌 빅테크 '추가 확보'…AI 데이터센터 18곳 '공식 채택'",1200),
+            ("758182","에스피소프트, 'PQC 필수' 양자난수생성도 개발 완료…'방패에 열쇠까지' 보안 핵심 '등극'",2200),
+          ]
+          for num,title,min_chars in cases:
+              url="http://www.newsprime.co.kr/news/article.html?no="+num
+              r=c.parse_original(url)
+              chars=len(r.get("body") or "")
+              match=c.similarity(title,r.get("title") or "")
+              parsed=urlparse(r.get("final_url") or "")
+              valid=(r.get("status_code")==200 and not r.get("error")
+                  and chars>=min_chars and bool(r.get("phrase_count"))
+                  and match is not None and match>=0.80
+                  and parsed.scheme=="https" and parsed.hostname=="www.newsprime.co.kr"
+                  and parse_qs(parsed.query).get("no")==[num]
+                  and not c.suspicious_body(r["body"]))
+              print("FIXED_PRIME",json.dumps({"article":num,"chars":chars,
+                  "phrase_count":r.get("phrase_count"),"title_similarity":match,
+                  "error":r.get("error"),"valid":valid},ensure_ascii=False),flush=True)
+              assert valid
+          sports=c.parse_original("https://m.sports.naver.com/basketball/article/065/0000305485")
+          print("FIXED_SPORTS",json.dumps({"publisher":sports.get("publisher"),
+                "phrase_count":sports.get("phrase_count"),"body_chars":len(sports.get("body") or "")},ensure_ascii=False),flush=True)
+          assert sports["publisher"]=="점프볼" and sports["phrase_count"]>0
+          print("DEC10_LIVE_PARSER_PASS",flush=True)
+          PY
+      - name: Try publisher-owned alternate hosts with ordinary HTTPS verification only
+        run: |
+          python - <<'PY'
+          import json
+          from collector import main as c
+          for host in ("idomin.com","m.idomin.com"):
+              url="https://"+host+"/news/articleView.html?idxno=2021734"
+              r=c.parse_original(url)
+              print("OFFICIAL_HOST_PROBE",json.dumps({"host":host,"status":r.get("status_code"),
+                  "error":r.get("error"),"final_url":r.get("final_url"),
+                  "publisher":r.get("publisher"),"chars":len(r.get("body") or ""),
+                  "phrases":r.get("phrase_count")},ensure_ascii=False),flush=True)
+          PY
