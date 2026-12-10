@@ -332,7 +332,7 @@ def repair_known_prime_short_bodies(articles, db):
         changes["body_repair_20261210_previous"] = {
             key: article[key] for key in changes if key in article
         }
-        db.collection("articles").document(article["id"]).set(changes, merge=True)
+        db.collection("articles").document(article["id"]).update(changes)
         article.update(changes)
         repaired += 1
         print("PRIME_REPAIRED", article["id"], "old_chars", len(old),
