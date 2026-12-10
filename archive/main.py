@@ -115,11 +115,23 @@ PUBLISHER_DISPLAY_BY_DOMAIN={
     "theguru.co.kr": "더구루",
     "journalist.or.kr": "한국기자협회",
     "inews24.com": "아이뉴스24",
+    "tfmedia.co.kr": "조세금융신문",
+    "medigatenews.com": "메디게이트뉴스",
+    "jibs.co.kr": "JIBS",
+    "kado.net": "강원도민일보",
+    "kr.people.com.cn": "인민망 한국어판",
+    "cfnews.kr": "유교신문",
+    "jumpball.co.kr": "점프볼",
+    "news1.kr": "뉴스1",
 }
 
 def display_name(article,aliases):
     name=basename(article)
     if name in aliases:return aliases[name]
+    if name.casefold() in ("m.sports.naver.com", "네이버 스포츠", "네이버스포츠", "미확인"):
+        parsed=urlparse(article.get("original_url") or article.get("naver_url") or "")
+        if parsed.hostname=="m.sports.naver.com" and re.fullmatch(r"/[a-z0-9_-]+/article/065/[0-9]+/?",parsed.path):
+            return aliases.get("m.sports.naver.com/065") or "점프볼"
     domain=name.casefold().removeprefix("www.")
     for publisher_host, publisher_label in PUBLISHER_DISPLAY_BY_DOMAIN.items():
         if domain==publisher_host or domain.endswith("."+publisher_host):
@@ -629,7 +641,12 @@ def ranking_source_name(article):
     raw = article.get("publisher_original")
     if not raw:
         raw = (urlparse(article.get("original_url") or "").hostname or "").lower().removeprefix("www.")
-    return re.sub(r"\s+", " ", str(raw or "")).strip() or "미확인"
+    raw = re.sub(r"\s+", " ", str(raw or "")).strip() or "미확인"
+    if raw.casefold() in ("m.sports.naver.com", "네이버 스포츠", "네이버스포츠", "미확인"):
+        parsed=urlparse(article.get("original_url") or article.get("naver_url") or "")
+        if parsed.hostname=="m.sports.naver.com" and re.fullmatch(r"/[a-z0-9_-]+/article/065/[0-9]+/?",parsed.path):
+            return "m.sports.naver.com/065"
+    return raw
 
 
 def publish_daily_ranking_summaries(db, articles, dates, checked_at):
