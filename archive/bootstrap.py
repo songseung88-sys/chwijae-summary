@@ -60,13 +60,14 @@ def release(db, owner):
 
 def needs_full_sync(payload, now):
     now = now.astimezone(KST)
-    if now.time() < clock_time(2,13):
+    cutoff = datetime.combine(now.date(), clock_time(2,16), tzinfo=KST)
+    if now < cutoff:
         return False
     if not payload or payload.get("status") != "success":
         return True
     try:
         stamp = datetime.fromisoformat(payload["updated_at"])
-        return stamp.tzinfo is None or stamp.astimezone(KST).date() < now.date()
+        return stamp.tzinfo is None or stamp.astimezone(KST) < cutoff
     except (KeyError, TypeError, ValueError):
         return True
 
@@ -89,7 +90,7 @@ def run():
         time.sleep(5)
     try:
         # Evaluate the heartbeat only under the same writer lease. A missed
-        # 02:13 full job (including a skipped overlap) is recovered next time.
+        # 02:16 full reconciliation (including a skipped overlap) is recovered next time.
         if scheduled and arguments == ["--mode", "logs", "--days", "2"]:
             snap = db.collection("archive_status").document("full").get()
             if needs_full_sync(snap.to_dict() if snap.exists else {}, datetime.now(KST)):
