@@ -1,11 +1,11 @@
 name: Keep Google Sheets archive in sync
 
 on:
-  schedule:
-    # UTC minute :16 and :46 = KST :16 and :46, after the :07/:37 collector.
-    - cron: "16,46 * * * *"
-    # 02:13 KST = 17:13 UTC; reconcile seven days after hourly classification.
-    - cron: "13 17 * * *"
+  # Cloud Scheduler owns the recurring schedule after cutover.
+  # Rollback: pause/delete chwijae-archive-half-hourly, then uncomment:
+  # schedule:
+  #   - cron: "16,46 * * * *"
+  #   - cron: "13 17 * * *"
   workflow_dispatch:
     inputs:
       mode:
