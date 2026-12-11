@@ -69,8 +69,11 @@ jobs:
           collector=Path("collector/main.py").read_text()
           assert '"domain_diagnostics": {}' in collector
           assert 'domain_stats["rejected"]' in collector
-          assert '13 17 * * *' in workflow
-          assert '16,46 * * * *' in workflow
+          assert not any(line.strip() == "schedule:" for line in workflow.splitlines())
+          assert "  workflow_dispatch:" in workflow
+          assert '#   - cron: "13 17 * * *"' in workflow
+          assert '#   - cron: "16,46 * * * *"' in workflow
+          assert '--schedule="16,46 * * * *"' in Path("infra/setup_archive_scheduler.sh").read_text()
           assert 'MAX_ARCHIVE_BODY_FETCH' in archive
           assert 'def archive_body(' in archive
           assert 'src=basename' in archive
