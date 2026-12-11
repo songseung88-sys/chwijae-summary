@@ -67,11 +67,11 @@ jobs:
       - name: Verify missing intermediate and inspect public article markup
         run: |
           python - <<'PY'
-          import requests, ssl, certifi, urllib3, subprocess, tempfile, json
+          import requests, ssl, certifi, urllib3, subprocess, tempfile, json, re
           from bs4 import BeautifulSoup
           from collector import main as c
           try:
-              response=requests.get("https://crt.sectigo.com/SectigoPublicServerAuthenticationCADVR36.crt",timeout=15)
+              response=requests.get("http://crt.sectigo.com/SectigoPublicServerAuthenticationCADVR36.crt",timeout=15)
               response.raise_for_status()
               raw=response.content
               pem=raw.decode("ascii") if raw.startswith(b"-----BEGIN CERTIFICATE-----") else ssl.DER_cert_to_PEM_cert(raw)
@@ -101,6 +101,8 @@ jobs:
                       node=soup.select_one("#article_main")
                       print("BELL_CHILDREN",json.dumps([{"tag":x.name,"class":x.get("class"),"id":x.get("id"),"chars":len(c.clean_text(x.get_text(" ",strip=True))),"phrase":c.contains_target_phrase(x.get_text(" ",strip=True))} for x in node.find_all(recursive=False)],ensure_ascii=False))
                   else:
+                      js=c.session.get("https://news.cpbc.co.kr/js/cnbc-front-pc-1.0.0.min.js",timeout=15).text
+                      print("CPBC_JS_ROUTES",json.dumps({"length":len(js),"routes":sorted(set(re.findall(r'["\'](/[^"\'\\s]{2,180})["\']',js)))[:100]},ensure_ascii=False))
                       print("CPBC_META",json.dumps({"scripts":[x.get("src") for x in soup.find_all("script",src=True)][:30],"inline":[{"id":x.get("id"),"type":x.get("type"),"chars":len(x.get_text()),"target":c.contains_target_phrase(x.get_text())} for x in soup.find_all("script") if not x.get("src")][:20],"body_visible_chars":len(soup.get_text(" ",strip=True)),"body_tag":soup.body is not None,"body_nodes":[{"tag":x.name,"id":x.get("id"),"class":x.get("class"),"chars":len(c.clean_text(x.get_text(" ",strip=True)))} for x in soup.find_all(["div","article","section","main","td","iframe"]) if (x.get("id") or x.get("class") or x.name=="iframe")][:50]},ensure_ascii=False))
               except Exception as e:
                   print("MARKUP_FAILURE",str(e)[:250])
