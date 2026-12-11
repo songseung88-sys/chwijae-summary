@@ -564,9 +564,11 @@ def repair_historical_short_bodies(db, writer, apply):
                     changed_terms.add("|".join((day,version,"셈이다" if term=="한 셈이다" else term)))
     # Preserve unrelated sheet cells and all original article metadata.
     requests = []
+    expected = []
     def patch_columns(name,row,cols):
         idx = keys[name][str(row[KEY_COL[name]])]
         for start,end in cols:
+            expected.append((f"'{name}'!{writer.col_name(start)}{idx+1}:{writer.col_name(end-1)}{idx+1}",[safe(v) for v in row[start:end]]))
             requests.append({"updateCells":{"range":{"sheetId":SHEET_HEADERS[name],"startRowIndex":idx,"endRowIndex":idx+1,"startColumnIndex":start,"endColumnIndex":end},"rows":[{"values":[value(v) for v in row[start:end]]}],"fields":"userEnteredValue"}})
     for row in rows["기사 목록"]:
         aid = str(row[0])
@@ -592,6 +594,21 @@ def repair_historical_short_bodies(db, writer, apply):
         writer.write_batch_with_retry(requests[start:start+150],start//150+1,(len(requests)+149)//150)
     if new_terms:
         writer.write({"무주체형 표현":new_terms})
+        term_keys=writer.keys(["무주체형 표현"])["무주체형 표현"]
+        for row in new_terms:
+            idx=term_keys[row[8]]+1
+            expected.append((f"'무주체형 표현'!A{idx}:I{idx}",[safe(v) for v in row]))
+    # Read back every changed range, including newly added expression rows.
+    for offset in range(0,len(expected),50):
+        group=expected[offset:offset+50]
+        actual=writer.api.values().batchGet(spreadsheetId=writer.id,ranges=[x[0] for x in group],valueRenderOption="UNFORMATTED_VALUE").execute().get("valueRanges",[])
+        if len(actual)!=len(group):
+            raise RuntimeError("HISTORICAL_REPAIR_READBACK_RANGE_COUNT")
+        for (range_name,wanted),response in zip(group,actual):
+            got=(response.get("values") or [[]])[0]
+            got=got+[""]*(len(wanted)-len(got))
+            if got!=wanted:
+                raise RuntimeError("HISTORICAL_REPAIR_READBACK_MISMATCH:"+range_name)
     print("HISTORICAL_REPAIR_SHEETS_OK",json.dumps({"article_ids":sorted(repaired),"analysis_changed":sorted(changed),"archive_only":sorted(set(repaired)-set(changed)),"changed_days":sorted(changed_days),"cell_range_updates":len(requests),"new_expression_rows":len(new_terms)},ensure_ascii=False),flush=True)
 
 
@@ -1034,6 +1051,8 @@ def main():
     ap.add_argument("--repair-apply",action="store_true")
     ap.add_argument("--days",type=int,default=7)
     args=ap.parse_args()
+    if args.repair_apply and args.mode!="repair-short":
+        ap.error("--repair-apply requires --mode repair-short")
     now=datetime.now(KST)
     dates={now.date()-timedelta(days=i) for i in range(max(1,min(args.days,90)))}
     global DB
