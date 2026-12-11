@@ -64,6 +64,48 @@ jobs:
               except Exception as e:
                   print("TLS",host,type(e).__name__,str(e)[:150])
           PY
+      - name: Verify missing intermediate and inspect public article markup
+        run: |
+          python - <<'PY'
+          import requests, ssl, certifi, urllib3, subprocess, tempfile, json
+          from bs4 import BeautifulSoup
+          from collector import main as c
+          try:
+              response=requests.get("https://crt.sh/?d=4267304690",timeout=12)
+              response.raise_for_status()
+              raw=response.content
+              pem=raw.decode("ascii") if raw.startswith(b"-----BEGIN CERTIFICATE-----") else ssl.DER_cert_to_PEM_cert(raw)
+              with tempfile.NamedTemporaryFile(mode="w") as f:
+                  f.write(pem); f.flush()
+                  p=subprocess.run(["openssl","verify","-CAfile",certifi.where(),f.name],capture_output=True,text=True)
+                  print("INTERMEDIATE_VERIFY",p.returncode,p.stdout.strip(),p.stderr.strip())
+                  if p.returncode==0:
+                      print("PUBLIC_INTERMEDIATE_PEM",json.dumps(pem))
+                      ctx=ssl.create_default_context(cafile=certifi.where())
+                      if hasattr(ssl,"VERIFY_X509_PARTIAL_CHAIN"):
+                          ctx.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+                      ctx.load_verify_locations(cadata=pem)
+                      h=urllib3.PoolManager(ssl_context=ctx,cert_reqs=ssl.CERT_REQUIRED)
+                      result=h.request("GET","https://www.idomin.com/news/articleView.html?idxno=2021734",headers={"User-Agent":c.session.headers.get("User-Agent","Mozilla/5.0")},redirect=False,retries=False,timeout=20)
+                      soup=BeautifulSoup(result.data,"html.parser")
+                      node=c.choose_body_container(soup,"www.idomin.com")
+                      print("IDOMIN_RECOVER",result.status,len(c.clean_text(node.get_text(" ",strip=True))) if node else 0, bool(node and c.contains_target_phrase(node.get_text(" ",strip=True))))
+              except_dummy=False
+          except Exception as e:
+              print("INTERMEDIATE_FAILURE",type(e).__name__,str(e)[:350])
+          for url in ["https://www.thebell.co.kr/front/newsview.asp?code=0405&key=202612081206319960103889","https://news.cpbc.co.kr/article/1177541"]:
+              try:
+                  r=c.session.get(url,timeout=15)
+                  soup=BeautifulSoup(r.text,"html.parser")
+                  host=requests.utils.urlparse(url).hostname
+                  if "thebell" in host:
+                      node=soup.select_one("#article_main")
+                      print("BELL_CHILDREN",json.dumps([{"tag":x.name,"class":x.get("class"),"id":x.get("id"),"chars":len(c.clean_text(x.get_text(" ",strip=True))),"phrase":c.contains_target_phrase(x.get_text(" ",strip=True))} for x in node.find_all(recursive=False)],ensure_ascii=False))
+                  else:
+                      print("CPBC_META",json.dumps({"scripts":[x.get("src") for x in soup.find_all("script",src=True)][:30],"inline":[{"id":x.get("id"),"type":x.get("type"),"chars":len(x.get_text()),"target":c.contains_target_phrase(x.get_text())} for x in soup.find_all("script") if not x.get("src")][:20],"body_nodes":[{"tag":x.name,"id":x.get("id"),"class":x.get("class"),"chars":len(c.clean_text(x.get_text(" ",strip=True)))} for x in soup.find_all(["div","article","section","main"]) if (x.get("id") or x.get("class")) and any(k in str(x.attrs).lower() for k in ("article","body","content","newsview","view"))][:50]},ensure_ascii=False))
+              except Exception as e:
+                  print("MARKUP_FAILURE",str(e)[:250])
+          PY
   cloud:
     runs-on: ubuntu-latest
     timeout-minutes: 5
