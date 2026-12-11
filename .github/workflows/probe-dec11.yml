@@ -71,7 +71,7 @@ jobs:
           from bs4 import BeautifulSoup
           from collector import main as c
           try:
-              response=requests.get("https://crt.sh/?d=4267304690",timeout=12)
+              response=requests.get("https://crt.sectigo.com/SectigoPublicServerAuthenticationCADVR36.crt",timeout=15)
               response.raise_for_status()
               raw=response.content
               pem=raw.decode("ascii") if raw.startswith(b"-----BEGIN CERTIFICATE-----") else ssl.DER_cert_to_PEM_cert(raw)
@@ -90,7 +90,6 @@ jobs:
                       soup=BeautifulSoup(result.data,"html.parser")
                       node=c.choose_body_container(soup,"www.idomin.com")
                       print("IDOMIN_RECOVER",result.status,len(c.clean_text(node.get_text(" ",strip=True))) if node else 0, bool(node and c.contains_target_phrase(node.get_text(" ",strip=True))))
-              except_dummy=False
           except Exception as e:
               print("INTERMEDIATE_FAILURE",type(e).__name__,str(e)[:350])
           for url in ["https://www.thebell.co.kr/front/newsview.asp?code=0405&key=202612081206319960103889","https://news.cpbc.co.kr/article/1177541"]:
@@ -102,7 +101,7 @@ jobs:
                       node=soup.select_one("#article_main")
                       print("BELL_CHILDREN",json.dumps([{"tag":x.name,"class":x.get("class"),"id":x.get("id"),"chars":len(c.clean_text(x.get_text(" ",strip=True))),"phrase":c.contains_target_phrase(x.get_text(" ",strip=True))} for x in node.find_all(recursive=False)],ensure_ascii=False))
                   else:
-                      print("CPBC_META",json.dumps({"scripts":[x.get("src") for x in soup.find_all("script",src=True)][:30],"inline":[{"id":x.get("id"),"type":x.get("type"),"chars":len(x.get_text()),"target":c.contains_target_phrase(x.get_text())} for x in soup.find_all("script") if not x.get("src")][:20],"body_nodes":[{"tag":x.name,"id":x.get("id"),"class":x.get("class"),"chars":len(c.clean_text(x.get_text(" ",strip=True)))} for x in soup.find_all(["div","article","section","main"]) if (x.get("id") or x.get("class")) and any(k in str(x.attrs).lower() for k in ("article","body","content","newsview","view"))][:50]},ensure_ascii=False))
+                      print("CPBC_META",json.dumps({"scripts":[x.get("src") for x in soup.find_all("script",src=True)][:30],"inline":[{"id":x.get("id"),"type":x.get("type"),"chars":len(x.get_text()),"target":c.contains_target_phrase(x.get_text())} for x in soup.find_all("script") if not x.get("src")][:20],"body_visible_chars":len(soup.get_text(" ",strip=True)),"body_tag":soup.body is not None,"body_nodes":[{"tag":x.name,"id":x.get("id"),"class":x.get("class"),"chars":len(c.clean_text(x.get_text(" ",strip=True)))} for x in soup.find_all(["div","article","section","main","td","iframe"]) if (x.get("id") or x.get("class") or x.name=="iframe")][:50]},ensure_ascii=False))
               except Exception as e:
                   print("MARKUP_FAILURE",str(e)[:250])
           PY
