@@ -110,6 +110,35 @@ jobs:
               except Exception as e:
                   print("MARKUP_FAILURE",str(e)[:250])
           PY
+      - name: Verify exact public CPBC frontend article endpoint
+        run: |
+          python - <<'PY'
+          import requests,json,re
+          from bs4 import BeautifulSoup
+          from collector import main as c
+          for article_id in ("1177541","1154697"):
+              url="https://apis.cpbc.co.kr/play-api/1.0/sbs_newsmedia/"+article_id
+              try:
+                  r=c.session.get(url,timeout=20,allow_redirects=False)
+                  print("CPBC_API_STATUS",article_id,r.status_code,r.headers.get("Content-Type"))
+                  r.raise_for_status()
+                  data=r.json()
+                  def walk(obj,path="",level=0):
+                      if level>7:return
+                      if isinstance(obj,dict):
+                          for k,v in obj.items(): walk(v,path+"."+str(k),level+1)
+                      elif isinstance(obj,list):
+                          print("CPBC_FIELD",path,"list",len(obj))
+                          if obj:walk(obj[0],path+"[0]",level+1)
+                      elif isinstance(obj,str):
+                          txt=c.clean_text(BeautifulSoup(obj,"html.parser").get_text(" ",strip=True))
+                          if len(obj)>100 or any(z in path.lower() for z in ("id","title","name","date","writer","pub","author")):
+                              print("CPBC_FIELD",path,"len",len(obj),"textlen",len(txt),"phrase",c.contains_target_phrase(txt),"value",obj[:110] if len(obj)<=110 else "")
+                      elif obj is not None:print("CPBC_FIELD",path,str(obj)[:100])
+                  walk(data)
+              except Exception as e:
+                  print("CPBC_API_ERROR",article_id,str(e)[:300])
+          PY
   cloud:
     runs-on: ubuntu-latest
     timeout-minutes: 5
