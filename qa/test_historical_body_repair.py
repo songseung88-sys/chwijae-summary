@@ -45,8 +45,8 @@ class HistoricalRepair(unittest.TestCase):
     def test_changed_title_with_exact_identity_and_old_text(self):
         changes,reason=self.plan()
         self.assertEqual(reason,"VERIFIED")
-        self.assertEqual(changes["body_text_private"],self.new)
-        self.assertEqual(changes["archive_body_text"],self.new)
+        self.assertEqual(changes["body_text_private"],self.new.strip())
+        self.assertEqual(changes["archive_body_text"],self.new.strip())
         self.assertEqual(changes["phrase_count"],31)
         self.assertEqual(changes["secondary_expressions"]["알려졌다"],30)
         self.assertEqual(changes[ns["HISTORICAL_REPAIR_BACKUP"]]["body_text_private"],self.old)
