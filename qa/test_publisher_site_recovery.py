@@ -188,5 +188,61 @@ class PublisherSiteRecovery(unittest.TestCase):
               "<meta itemprop='articleBody' content='"+KBSM_TEXT+"'></head><body></body></html>")
         self.assertIsNone(c.publisher_body_node(BeautifulSoup(html,"html.parser"),"www.kbsm.net"))
 
+
+    def test_idomin_missing_intermediate_is_narrow_and_verified(self):
+        import requests
+        url="https://www.idomin.com/news/articleView.html?idxno=2021734"
+        issuer_error=requests.exceptions.SSLError("unable to get local issuer certificate")
+        self.assertTrue(c.idomin_missing_issuer(url,issuer_error))
+        for wrong in (
+            "https://evil.idomin.com/news/articleView.html?idxno=2021734",
+            "https://www.idomin.com.evil.net/news/articleView.html?idxno=2021734",
+            "http://www.idomin.com/news/articleView.html?idxno=2021734",
+            "https://www.idomin.com/news/articleView.html?idxno=x",
+            "https://www.idomin.com:444/news/articleView.html?idxno=2021734",
+        ):
+            self.assertFalse(c.idomin_missing_issuer(wrong,issuer_error))
+        self.assertFalse(c.idomin_missing_issuer(url,requests.exceptions.SSLError("certificate has expired")))
+        self.assertFalse(c.idomin_missing_issuer(url,requests.exceptions.SSLError("hostname mismatch")))
+        text="경남도민일보 취재를 종합하면 해당 사안에 대한 조사 결과가 나왔다. " * 5
+        html="<article><p>"+text+"</p></article>"
+        with patch.object(c.session,"get",side_effect=issuer_error), patch.object(c,"fetch_idomin_with_intermediate",return_value=FakeResponse(200,url,html)) as fetch:
+            result=c.parse_original(url)
+        fetch.assert_called_once_with(url)
+        self.assertEqual(result["fetch_variant"],"VERIFIED_INTERMEDIATE")
+        self.assertEqual(result["phrase_count"],5)
+        with patch.object(c.session,"get",side_effect=issuer_error), patch.object(c,"fetch_idomin_with_intermediate",side_effect=Exception("chain failed")):
+            self.assertEqual(c.parse_original(url)["error"],"REQUEST_ERROR:SSLError")
+
+    def test_idomin_context_keeps_root_and_hostname_verification(self):
+        import ssl
+        from types import SimpleNamespace
+        url="https://www.idomin.com/news/articleView.html?idxno=2021734"
+        with patch("urllib3.PoolManager") as factory:
+            factory.return_value.request.return_value=SimpleNamespace(status=200,data=b"public html",headers={"Content-Type":"text/html"})
+            r=c.fetch_idomin_with_intermediate(url)
+            ctx=factory.call_args.kwargs["ssl_context"]
+            self.assertEqual(ctx.verify_mode,ssl.CERT_REQUIRED)
+            self.assertTrue(ctx.check_hostname)
+            if hasattr(ssl,"VERIFY_X509_PARTIAL_CHAIN"):
+                self.assertFalse(ctx.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
+            self.assertFalse(factory.return_value.request.call_args.kwargs["redirect"])
+            self.assertEqual(r.content,b"public html")
+            factory.return_value.clear.assert_called_once()
+
+    def test_thebell_article_main_mixed_br_and_paragraphs(self):
+        url="https://www.thebell.co.kr/front/newsview.asp?code=0405&key=202612081206319960103889"
+        text="취재를 종합하면 회사는 신규 계약의 구체적인 내용을 검토 중인 것으로 알려졌다. " * 3
+        tail="계약 이후 생산 준비와 연구 개발 투자가 이어질 예정이다. " * 20
+        html="<div id='article_main' class='viewSection'><p class='tip'>공개 안내입니다.</p><p>"+text+"</p>"+tail+"<br>"+tail+"<div class='article_content_banner'>관련 기사 취재를 종합하면 광고 문구입니다.</div></div>"
+        with patch.object(c.session,"get",return_value=FakeResponse(200,url,html)):
+            result=c.parse_original(url)
+        self.assertGreater(len(result["body"]),500)
+        self.assertIn("생산 준비",result["body"])
+        self.assertEqual(result["phrase_count"],3)
+        self.assertNotIn("광고 문구",result["body"])
+        self.assertNotIn("공개 안내",result["body"])
+        self.assertIsNone(c.publisher_body_node(BeautifulSoup(html,"html.parser"),"another.example.com"))
+
 if __name__=="__main__":
     unittest.main()
