@@ -1,0 +1,60 @@
+name: Verify historical body repair candidates (read only)
+on:
+  push:
+    branches: [diagnostic/dec11-historical-bodies]
+    paths: [".github/workflows/verify-historical-bodies.yml"]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: chwijae-summary
+          workload_identity_provider: projects/761297976744/locations/global/workloadIdentityPools/github/providers/chwijae-summary
+          service_account: github-deployer@chwijae-summary.iam.gserviceaccount.com
+      - run: python -m pip install --quiet -r collector/requirements.txt
+      - name: Compare stored and current public body, print metadata and counts only
+        run: |
+          python - <<'PY'
+          import hashlib,json,re
+          from google.cloud import firestore
+          from collector import main as c
+          db=firestore.Client(project="chwijae-summary")
+          ids=[
+            "3548f93ac19fc71113e279cb442a054e",
+            "fff7ffa2b66a3dcf5f5bc629c6ec00e1",
+            "8885f539227cd1e6cda906f1c139edfe",
+            "072d9cf77036f02bccfe4741e5d1ffe5",
+            "bab8c3115baf02f607bf2639e687b07a",
+            "68cebe7ec70912aae341c9b251273d58",
+            "5c9ba081c21b472ef4e1e030d0f49c6e",
+          ]
+          def norm(s):
+              return re.sub(r"\s+","",s or "")
+          def digest(s):
+              return hashlib.sha256((s or "").encode()).hexdigest()
+          for id in ids:
+              try:
+                  a=db.collection("articles").document(id).get().to_dict() or {}
+                  if not a:
+                      print("MISSING",id);continue
+                  old=a.get("body_text_private") or ""
+                  archived=a.get("archive_body_text") or ""
+                  naver=id==ids[0]
+                  url=a.get("naver_url" if naver else "original_url")
+                  result=c.parse_naver(url) if naver else c.parse_original(url)
+                  new=result.get("body") or ""
+                  title=a.get("title_resolved") or a.get("api_title") or ""
+                  counts=lambda s:c.target_phrase_counts(s)
+                  print("HISTORICAL_VERIFY",json.dumps({"id":id,"date":str(a.get("api_pubdate")),"state":a.get("status"),"basis":a.get("content_basis"),"source":a.get("archive_body_source"),"archive_state":a.get("archive_body_status"),"old_chars":len(old),"archive_chars":len(archived),"new_chars":len(new),"old_sha":digest(old),"archive_sha":digest(archived),"old_in_new":bool(old and norm(old) in norm(new)),"archive_in_new":bool(archived and norm(archived) in norm(new)),"analysis_eq_new":norm(old)==norm(new),"title":title,"new_title":result.get("title"),"title_similarity":c.similarity(title,result.get("title") or ""),"original_url":a.get("original_url"),"naver_url":a.get("naver_url"),"final":result.get("final_url"),"error":result.get("error"),"old_counts":counts(old),"archive_counts":counts(archived),"new_counts":counts(new),"old_secondary":c.secondary_counts(old),"new_secondary":c.secondary_counts(new),"secondary_version":a.get("secondary_taxonomy_version"),"candidate_version":a.get("subjectless_candidate_version")},ensure_ascii=False),flush=True)
+              except Exception as e:
+                  print("VERIFY_ERROR",id,type(e).__name__,str(e)[:200],flush=True)
+          PY
