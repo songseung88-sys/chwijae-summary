@@ -103,6 +103,9 @@ jobs:
                   else:
                       js=c.session.get("https://news.cpbc.co.kr/js/cnbc-front-pc-1.0.0.min.js",timeout=15).text
                       print("CPBC_JS_ROUTES",json.dumps({"length":len(js),"routes":sorted(set(re.findall(r'["\'](/[^"\'\\s]{2,180})["\']',js)))[:100]},ensure_ascii=False))
+                      for pattern in [r"article/realtimeView",r"api.{0,15}cpbc.co.kr",r"articleView",r"articleDetail",r"getArticle",r"article_no",r"articleNo",r"articleId",r"getNews",r"newsId",r"article/"]:
+                          hits=list(re.finditer(pattern,js,re.I))
+                          print("CPBC_ROUTE_CONTEXT",pattern,len(hits),json.dumps([js[max(0,m.start()-140):m.end()+140] for m in hits[:6]],ensure_ascii=False))
                       print("CPBC_META",json.dumps({"scripts":[x.get("src") for x in soup.find_all("script",src=True)][:30],"inline":[{"id":x.get("id"),"type":x.get("type"),"chars":len(x.get_text()),"target":c.contains_target_phrase(x.get_text())} for x in soup.find_all("script") if not x.get("src")][:20],"body_visible_chars":len(soup.get_text(" ",strip=True)),"body_tag":soup.body is not None,"body_nodes":[{"tag":x.name,"id":x.get("id"),"class":x.get("class"),"chars":len(c.clean_text(x.get_text(" ",strip=True)))} for x in soup.find_all(["div","article","section","main","td","iframe"]) if (x.get("id") or x.get("class") or x.name=="iframe")][:50]},ensure_ascii=False))
               except Exception as e:
                   print("MARKUP_FAILURE",str(e)[:250])
