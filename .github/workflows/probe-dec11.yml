@@ -1,0 +1,80 @@
+name: Probe public publisher recovery and archive state
+on:
+  push:
+    branches: [diagnostic/dec11-publisher-recovery]
+    paths: [".github/workflows/probe-dec11.yml"]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  public:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --quiet -r collector/requirements.txt
+      - name: Verify public HTTPS and article DOM (no authentication bypass)
+        run: |
+          python - <<'PY'
+          import requests, json, subprocess, ssl, socket
+          from bs4 import BeautifulSoup
+          from collector import main as c
+          from urllib.parse import urlparse
+          urls={
+              "idomin-www":"https://www.idomin.com/news/articleView.html?idxno=2021734",
+              "idomin-root":"https://idomin.com/news/articleView.html?idxno=2021734",
+              "thebell-0405":"https://www.thebell.co.kr/front/newsview.asp?code=0405&key=202612081206319960103889",
+              "thebell-0408":"https://www.thebell.co.kr/front/newsview.asp?code=0408&key=202612081206319960103889",
+              "cpbc-syndication":"https://news.catholic.or.kr/WZ_NP/section/view.asp?cseq=2&seq=219511&tbcode=SEC01",
+              "cpbc-old":"https://news.cpbc.co.kr/article/1154697",
+          }
+          def probe(case,url):
+              try:
+                  r=c.session.get(url,timeout=20,allow_redirects=True)
+                  r.encoding=r.apparent_encoding or "utf-8" if not r.encoding or r.encoding.lower()=="iso-8859-1" else r.encoding
+                  soup=BeautifulSoup(r.text,"html.parser")
+                  data=c.news_jsonld(soup)
+                  cand=[]
+                  for n in soup.find_all(["div","article","section","td","main"]):
+                      if not n.get("id") and not n.get("class"): continue
+                      txt=c.clean_text(n.get_text(" ",strip=True))
+                      if 100 <= len(txt) <= 15000 and c.contains_target_phrase(txt):
+                          cand.append({"tag":n.name,"id":n.get("id"),"class":n.get("class"),"chars":len(txt),"p":len(n.find_all("p"))})
+                  cand.sort(key=lambda a:a["chars"])
+                  parsed=c.parse_original(url)
+                  links=[{"href":a.get("href"),"text":a.get_text(" ",strip=True)} for a in soup.find_all("a",href=True) if "기사원문" in a.get_text(" ",strip=True) or ("news.cpbc.co.kr/article/" in a["href"])]
+                  print("PROBE",json.dumps({"case":case,"status":r.status_code,"final":r.url,"title":parsed["title"],"publisher":parsed["publisher"],"error":parsed["error"],"body_chars":len(parsed["body"]),"phrases":parsed["phrase_count"],"candidates":cand[:16],"jsonld_body_chars":len(str(data.get("articleBody") or "")),"links":links[:5]},ensure_ascii=False))
+                  return links
+              except Exception as exc:
+                  print("PROBE",json.dumps({"case":case,"error":str(exc)[:500]},ensure_ascii=False))
+                  return []
+          for case,url in urls.items():
+              links=probe(case,url)
+              if case=="cpbc-syndication":
+                  for l in links:
+                      if urlparse(l["href"]).scheme=="https" and urlparse(l["href"]).hostname=="news.cpbc.co.kr":
+                          probe("cpbc-exact-original",l["href"])
+          for host in ("www.idomin.com","idomin.com"):
+              try:
+                  p=subprocess.run(["openssl","s_client","-connect",host+":443","-servername",host,"-verify_hostname",host,"-verify_return_error","-showcerts"],input="",capture_output=True,text=True,timeout=12)
+                  print("TLS",host,p.returncode,"; ".join(x.strip() for x in (p.stdout+"\n"+p.stderr).splitlines() if any(y in x for y in ("Verify return code","verify error","subject=","issuer=","depth="," s:"," i:"))))
+              except Exception as e:
+                  print("TLS",host,type(e).__name__,str(e)[:150])
+          PY
+  cloud:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: chwijae-summary
+          workload_identity_provider: projects/761297976744/locations/global/workloadIdentityPools/github/providers/chwijae-summary
+          service_account: github-deployer@chwijae-summary.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Confirm new archive scheduler and recent actual executions
+        run: |
+          gcloud scheduler jobs list --project=chwijae-summary --location=asia-northeast3 --format='table(name,schedule,timeZone,state)'
+          gcloud run jobs executions list --job=chwijae-daily-archive --project=chwijae-summary --region=asia-northeast3 --limit=6
