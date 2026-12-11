@@ -47,16 +47,16 @@ body='{"overrides":{"containerOverrides":[{"args":["--mode","logs","--days","2",
 common=("${G[@]}" --time-zone="Asia/Seoul" --uri="${URI}"
   --http-method=POST --oauth-service-account-email="${SA}"
   --oauth-token-scope="https://www.googleapis.com/auth/cloud-platform"
-  --headers="Content-Type=application/json" --message-body="${body}"
+  --message-body="${body}"
   --attempt-deadline=120s --max-retry-attempts=0 --quiet)
 if [[ "${exists}" == false ]]; then
   if [[ "$(TZ=Asia/Seoul date +%m-%d)" == "02-29" ]]; then
     echo "Do not stage on leap day." >&2; exit 1
   fi
-  gcloud scheduler jobs create http "${NAME}" "${common[@]}" --schedule="0 0 29 2 *"
+  gcloud scheduler jobs create http "${NAME}" "${common[@]}" --headers="Content-Type=application/json" --schedule="0 0 29 2 *"
   gcloud scheduler jobs pause "${NAME}" "${G[@]}" --quiet
 fi
-gcloud scheduler jobs update http "${NAME}" "${common[@]}" --schedule="16,46 * * * *"
+gcloud scheduler jobs update http "${NAME}" "${common[@]}" --update-headers="Content-Type=application/json" --schedule="16,46 * * * *"
 state="$(gcloud scheduler jobs describe "${NAME}" "${G[@]}" --format='value(state)')"
 if [[ "${state}" != "PAUSED" ]]; then
   gcloud scheduler jobs pause "${NAME}" "${G[@]}" --quiet
