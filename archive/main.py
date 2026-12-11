@@ -340,6 +340,278 @@ def repair_known_prime_short_bodies(articles, db):
     return repaired
 
 
+# Explicit historical repair allowlist, verified against the private archive
+# and public diagnostic run 48704498322. No broad automatic historical rewrite.
+HISTORICAL_BODY_TARGETS = {
+    "3548f93ac19fc71113e279cb442a054e": ["2026-10-20","https://www.newsis.com/view/NISX20261020_0003833999","https://n.news.naver.com/mnews/article/003/0014267066?sid=102",273,"경찰, '민주당 전대 여론조사 허위응답 유도' 유튜버 압수수색","경찰, '민주당 전대 여론조사 허위응답 유도' 유튜버 압수수색",900,"NAVER"],
+    "fff7ffa2b66a3dcf5f5bc629c6ec00e1": ["2026-10-25","https://www.kbmaeil.com/article/20261025500214","",162,"짓지도 않을 땅 사놓고… 영덕군, 테니스장에 35억 ‘혈세 탕진’","짓지도 않을 땅 사놓고… 영덕군, 테니스장에 35억 ‘혈세 탕진’",1000,"ORIGINAL"],
+    "8885f539227cd1e6cda906f1c139edfe": ["2026-10-26","https://www.kbmaeil.com/article/20261026500120","",257,"셔터 내리고 1000만원 합의?... 울릉도 폄훼한 ‘유튜브 자작극’ 파문","“울릉도를 ‘협박, 감금의 섬’으로 만들다니…”한 유트브의 ‘자작극’ 영상본 주민들 경악",1400,"ORIGINAL"],
+    "072d9cf77036f02bccfe4741e5d1ffe5": ["2026-10-29","https://www.jjan.kr/article/20261029500498","",152,"14개월 수장 공백에 공무원 ‘정거장’ 된 군산문화관광재단","14개월 수장 공백에 공무원 ‘정거장’ 된 군산문화관광재단",1500,"ORIGINAL"],
+    "bab8c3115baf02f607bf2639e687b07a": ["2026-11-02","https://www.news2day.co.kr/article/20261102500092","",150,"경북 의성문화원 인사 논란 확산…원장 아들·사무국장 모두 퇴사","경북 의성문화원 인사 논란 확산…원장 아들·사무국장 모두 퇴사",1100,"ORIGINAL"],
+    "68cebe7ec70912aae341c9b251273d58": ["2026-11-02","https://www.kbmaeil.com/article/20261102500667","",170,"‘탁상행정이 부른 혈세 낭비’... 한국공항공사 울릉 사택 부지 국감서 철퇴","한국공항공사 60억원 넣은 울릉 사택 부지 무용지물, 국정감사서 된서리",1200,"ORIGINAL"],
+    "5c9ba081c21b472ef4e1e030d0f49c6e": ["2026-11-09","https://www.jjan.kr/article/20261109500438","",269,"직함은 상임이사, 권한은 기관장…고창문화관광재단 청문회 회피","직함은 상임이사, 권한은 기관장…고창문화관광재단 청문회 미개최",1200,"ORIGINAL"],
+}
+HISTORICAL_REPAIR_MARKER = "body_repair_20261211"
+HISTORICAL_REPAIR_BACKUP = "body_repair_20261211_previous"
+
+
+def repair_normalized(text):
+    return re.sub(r"\s+", "", str(text or ""))
+
+
+def repair_old_content_present(old, new):
+    """All old substantive text must be present, in original order.
+    Whitespace is the only normalization; no fuzzy content substitution.
+    """
+    haystack = repair_normalized(new)
+    needle = repair_normalized(old)
+    if len(needle) < 80:
+        return False
+    if needle in haystack:
+        return True
+    paragraphs = [repair_normalized(p) for p in str(old).splitlines() if p.strip()]
+    if not paragraphs or any(len(p) < 12 for p in paragraphs):
+        return False
+    pos = 0
+    for p in paragraphs:
+        start = haystack.find(p, pos)
+        if start < 0:
+            return False
+        pos = start + len(p)
+    return True
+
+
+def repair_counts_nondecreasing(old, new):
+    return all(int(new.get(k, 0) or 0) >= int(v or 0)
+               for k, v in (old or {}).items())
+
+
+def plan_historical_body_repair(article, target, result):
+    """Pure planner: identity, exact known titles, saved length and content
+    overlap must all pass. Archive-only repairs never touch analysis fields.
+    """
+    day, original, naver, old_len, old_title, current_title, minimum, basis = target
+    stamp = norm_time(article.get("api_pubdate"))
+    if (not stamp or str(stamp.date()) != day or article.get("status") != "accepted"
+            or article.get("content_basis") != basis
+            or article.get("archive_body_status") != "수집 성공"
+            or article.get("archive_body_source") != "원문"
+            or article.get("original_url") != original
+            or (article.get("naver_url") or "") != naver
+            or repair_normalized(article.get("title_resolved") or article.get("api_title")) != repair_normalized(old_title)):
+        return None, "STORED_IDENTITY_MISMATCH"
+    old_archive = article.get("archive_body_text") or ""
+    old_analysis = article.get("body_text_private") or ""
+    new = (result.get("body") or "").strip()
+    if len(old_archive) != old_len or not old_analysis:
+        return None, "STORED_BODY_CHANGED"
+    if (result.get("error") or not result.get("ok")
+            or repair_normalized(result.get("title")) != repair_normalized(current_title)
+            or not body_quality(result)[0] or len(new) < minimum
+            or len(new) < 3 * old_len):
+        return None, "SOURCE_NOT_VERIFIED"
+    if basis == "ORIGINAL" and (result.get("status_code") != 200
+            or canonical_article_url(result.get("final_url")) != canonical_article_url(original)):
+        return None, "SOURCE_URL_MISMATCH"
+    if not repair_old_content_present(old_archive, new):
+        return None, "ARCHIVE_CONTENT_NOT_CONTAINED"
+    analysis_changed = repair_normalized(old_analysis) != repair_normalized(new)
+    if analysis_changed and (len(old_analysis) >= len(new)
+            or not repair_old_content_present(old_analysis, new)):
+        return None, "ANALYSIS_CONTENT_NOT_CONTAINED"
+    checked = datetime.now(KST).isoformat()
+    changes = {
+        "archive_body_text": new,
+        "archive_body_source": "네이버뉴스" if basis == "NAVER" else "원문",
+        "archive_body_status": "수집 성공",
+        "archive_body_error": "",
+        "archive_body_checked_at": checked,
+        "archive_body_provenance": "verified_historical_short_body_repair_20261211",
+        "archive_version": ARCHIVE_VERSION,
+    }
+    if analysis_changed:
+        counts = parser.target_phrase_counts(new)
+        expressions = parser.secondary_counts(new)
+        candidates = parser.subjectless_candidate_fields(new)
+        groups = parser.subjectless_type_counts(new, expressions)
+        if (article.get("secondary_taxonomy_version") != parser.SECONDARY_TAXONOMY_VERSION
+                or article.get("subjectless_candidate_version") != candidates.get("subjectless_candidate_version")
+                or not repair_counts_nondecreasing(article.get("phrase_counts"), counts)
+                or not repair_counts_nondecreasing(parser.target_phrase_counts(old_analysis), counts)
+                or not repair_counts_nondecreasing(article.get("secondary_expressions"), expressions)
+                or not repair_counts_nondecreasing(article.get("subjectless_type_counts"), groups)
+                or not repair_counts_nondecreasing(article.get("subjectless_candidate_counts"), candidates.get("subjectless_candidate_counts") or {})):
+            return None, "ANALYSIS_VERSION_OR_COUNT_REGRESSION"
+        changes.update({
+            "body_text_private": new, "phrase_counts": counts,
+            "phrase_count": sum(counts.values()),
+            "phrase_contexts": result.get("phrase_contexts") or [],
+            "secondary_expressions": expressions, "subjectless_type_counts": groups,
+            **candidates,
+        })
+    changes[HISTORICAL_REPAIR_BACKUP] = {k: article[k] for k in changes if k in article}
+    changes[HISTORICAL_REPAIR_MARKER] = {
+        "at": checked, "analysis_changed": analysis_changed, "old_archive_chars": old_len,
+        "new_chars": len(new), "old_analysis_chars": len(old_analysis),
+        "old_title": old_title, "verified_source_title": current_title,
+        "source_url": naver if basis == "NAVER" else original,
+        "previously_absent_fields": [k for k in changes if k not in article and k != HISTORICAL_REPAIR_BACKUP],
+    }
+    return changes, "VERIFIED"
+
+
+def historical_update_fields(db, ref, snapshot, changes):
+    # Never overwrite a concurrent collector update or create a missing doc.
+    @firestore.transactional
+    def apply(tx):
+        current = ref.get(transaction=tx)
+        if not current.exists or current.update_time != snapshot.update_time:
+            return False
+        tx.update(ref, changes)
+        return True
+    return apply(db.transaction())
+
+
+def repair_historical_short_bodies(db, writer, apply):
+    """Explicit one-off operation under archive writer lease, resumable after
+    a Sheets failure. Do not touch normal full/log heartbeats or other dates.
+    """
+    keys = writer.keys(["기사 목록","일별 통계","언론사별","무주체형 표현"])
+    article_keys = keys["기사 목록"]
+    planned = {}
+    repaired = {}
+    for aid, target in HISTORICAL_BODY_TARGETS.items():
+        ref = db.collection("articles").document(aid)
+        snap = ref.get()
+        if not snap.exists or aid not in article_keys:
+            print("HISTORICAL_REPAIR_SKIP", aid, "MISSING_DOCUMENT_OR_SHEET_ROW", flush=True)
+            continue
+        article = snap.to_dict() or {}
+        if article.get(HISTORICAL_REPAIR_MARKER):
+            repaired[aid] = article
+            print("HISTORICAL_REPAIR_ALREADY_APPLIED", aid, flush=True)
+            continue
+        source = target[2] if target[7] == "NAVER" else target[1]
+        result = parser.parse_naver(source) if target[7] == "NAVER" else parser.parse_original(source)
+        changes, reason = plan_historical_body_repair(article,target,result)
+        if not changes:
+            print("HISTORICAL_REPAIR_SKIP", aid, reason, flush=True)
+            continue
+        planned[aid] = (ref,snap,article,changes)
+        print("HISTORICAL_REPAIR_PLAN", aid, json.dumps(changes[HISTORICAL_REPAIR_MARKER],ensure_ascii=False), flush=True)
+    if not apply:
+        print("HISTORICAL_REPAIR_DRY_RUN",len(planned),"already_applied",len(repaired),flush=True)
+        return
+    # Ensure all affected dates and publisher rows exist and agree with
+    # current deduplicated accepted document counts before touching Firestore.
+    pending = set(planned) | set(repaired)
+    if not pending:
+        print("HISTORICAL_REPAIR_NO_VERIFIED_TARGETS",flush=True)
+        return
+    dates = {date.fromisoformat(HISTORICAL_BODY_TARGETS[i][0]) for i in pending}
+    raw = scan_articles(db,dates)
+    raw_by_id = {a["id"]:a for a in raw}
+    aliases_doc = db.collection("site_config").document("publisher_aliases").get()
+    aliases = (aliases_doc.to_dict() or {}).get("aliases",{}) if aliases_doc.exists else {}
+    daily_counts = collections.Counter(a["_date"] for a in raw)
+    publisher_counts = collections.Counter((a["_date"],basename(a)) for a in raw)
+    for aid in list(pending):
+        day = HISTORICAL_BODY_TARGETS[aid][0]
+        a = raw_by_id.get(aid)
+        if a is None or day not in keys["일별 통계"] or day+"|"+basename(a) not in keys["언론사별"]:
+            print("HISTORICAL_REPAIR_SKIP",aid,"AGGREGATE_IDENTITY_MISSING",flush=True)
+            pending.remove(aid)
+            continue
+        daily_row = keys["일별 통계"][day]+1
+        pub_row = keys["언론사별"][day+"|"+basename(a)]+1
+        ranges = [f"'일별 통계'!A{daily_row}:B{daily_row}",f"'언론사별'!A{pub_row}:D{pub_row}"]
+        rows = writer.api.values().batchGet(spreadsheetId=writer.id,ranges=ranges,valueRenderOption="UNFORMATTED_VALUE").execute().get("valueRanges",[])
+        drow = rows[0].get("values",[[]])[0]
+        prow = rows[1].get("values",[[]])[0]
+        if (len(drow)<2 or len(prow)<4 or str(drow[0])!=day or str(prow[0])!=day
+                or str(prow[1])!=basename(a) or int(drow[1])!=daily_counts[day]
+                or int(prow[3])!=publisher_counts[(day,basename(a))]):
+            print("HISTORICAL_REPAIR_SKIP",aid,"AGGREGATE_COUNT_MISMATCH",flush=True)
+            pending.remove(aid)
+    for aid in sorted(pending & set(planned)):
+        ref,snap,a,changes = planned[aid]
+        if historical_update_fields(db,ref,snap,changes):
+            a.update(changes)
+            repaired[aid] = a
+            print("HISTORICAL_REPAIR_APPLIED",aid,flush=True)
+        else:
+            print("HISTORICAL_REPAIR_SKIP",aid,"CONCURRENT_UPDATE",flush=True)
+    repaired = {i:a for i,a in repaired.items() if i in pending}
+    if not repaired:
+        return
+    for aid,a in repaired.items():
+        raw_by_id[aid].update(a)
+    now = datetime.now(KST).isoformat()
+    rows,_ = collect_rows(raw,aliases,now,0,read_only_bodies=True)
+    changed = {i:a for i,a in repaired.items() if a[HISTORICAL_REPAIR_MARKER]["analysis_changed"]}
+    changed_days = {HISTORICAL_BODY_TARGETS[i][0] for i in changed}
+    changed_publishers = {HISTORICAL_BODY_TARGETS[i][0]+"|"+basename(a) for i,a in changed.items()}
+    # Only expression terms whose counts changed are rewritten/inserted.
+    changed_terms = set()
+    for aid,a in changed.items():
+        day = HISTORICAL_BODY_TARGETS[aid][0]
+        before = a[HISTORICAL_REPAIR_BACKUP]
+        for field,version in [("secondary_expressions","paper-table3-v2"),("subjectless_candidate_counts",CANDIDATE_VERSION)]:
+            old = before.get(field) or {}
+            new = a.get(field) or {}
+            for term in set(old)|set(new):
+                if old.get(term,0)!=new.get(term,0):
+                    changed_terms.add("|".join((day,version,"셈이다" if term=="한 셈이다" else term)))
+    # Preserve unrelated sheet cells and all original article metadata.
+    requests = []
+    expected = []
+    def patch_columns(name,row,cols):
+        idx = keys[name][str(row[KEY_COL[name]])]
+        for start,end in cols:
+            expected.append((f"'{name}'!{writer.col_name(start)}{idx+1}:{writer.col_name(end-1)}{idx+1}",[safe(v) for v in row[start:end]]))
+            requests.append({"updateCells":{"range":{"sheetId":SHEET_HEADERS[name],"startRowIndex":idx,"endRowIndex":idx+1,"startColumnIndex":start,"endColumnIndex":end},"rows":[{"values":[value(v) for v in row[start:end]]}],"fields":"userEnteredValue"}})
+    for row in rows["기사 목록"]:
+        aid = str(row[0])
+        if aid in repaired:
+            cols = [(20,26),(27,29)]
+            if aid in changed:
+                cols += [(7,10),(17,18),(29,33)]
+            patch_columns("기사 목록",row,cols)
+    for row in rows["일별 통계"]:
+        if row[0] in changed_days:
+            patch_columns("일별 통계",row,[(6,10),(12,14),(15,27)])
+    for row in rows["언론사별"]:
+        if row[10] in changed_publishers:
+            patch_columns("언론사별",row,[(5,10),(11,21)])
+    new_terms = []
+    for row in rows["무주체형 표현"]:
+        if row[8] in changed_terms:
+            if row[8] in keys["무주체형 표현"]:
+                patch_columns("무주체형 표현",row,[(5,8)])
+            else:
+                new_terms.append(row)
+    for start in range(0,len(requests),150):
+        writer.write_batch_with_retry(requests[start:start+150],start//150+1,(len(requests)+149)//150)
+    if new_terms:
+        writer.write({"무주체형 표현":new_terms})
+        term_keys=writer.keys(["무주체형 표현"])["무주체형 표현"]
+        for row in new_terms:
+            idx=term_keys[row[8]]+1
+            expected.append((f"'무주체형 표현'!A{idx}:I{idx}",[safe(v) for v in row]))
+    # Read back every changed range, including newly added expression rows.
+    for offset in range(0,len(expected),50):
+        group=expected[offset:offset+50]
+        actual=writer.api.values().batchGet(spreadsheetId=writer.id,ranges=[x[0] for x in group],valueRenderOption="UNFORMATTED_VALUE").execute().get("valueRanges",[])
+        if len(actual)!=len(group):
+            raise RuntimeError("HISTORICAL_REPAIR_READBACK_RANGE_COUNT")
+        for (range_name,wanted),response in zip(group,actual):
+            got=(response.get("values") or [[]])[0]
+            got=got+[""]*(len(wanted)-len(got))
+            if got!=wanted:
+                raise RuntimeError("HISTORICAL_REPAIR_READBACK_MISMATCH:"+range_name)
+    print("HISTORICAL_REPAIR_SHEETS_OK",json.dumps({"article_ids":sorted(repaired),"analysis_changed":sorted(changed),"archive_only":sorted(set(repaired)-set(changed)),"changed_days":sorted(changed_days),"cell_range_updates":len(requests),"new_expression_rows":len(new_terms)},ensure_ascii=False),flush=True)
+
+
 def scan_articles(db,dates):
     start=min(dates)
     stream=db.collection("articles").order_by("api_pubdate",direction=firestore.Query.DESCENDING).stream()
@@ -368,7 +640,7 @@ def scan_runs(db,mode,dates):
             rows.append(obj)
     return rows
 
-def collect_rows(articles,aliases,now,max_fetch):
+def collect_rows(articles,aliases,now,max_fetch,read_only_bodies=False):
     out={name:[] for name in SHEET_HEADERS}
     bydate=collections.defaultdict(list)
     for a in articles:bydate[a["_date"]].append(a)
@@ -430,6 +702,8 @@ def collect_rows(articles,aliases,now,max_fetch):
                 body=body.strip()
                 source=a.get("archive_body_source") or ""
                 status="수집 성공";error="";checked=a.get("archive_body_checked_at") or ""
+            elif read_only_bodies:
+                body="수집 대기";source="";status="수집 대기";error="";checked=""
             else:
                 # A cached, verified body needs no HTTP and must not consume
                 # the per-execution network budget. This prevents the archive
@@ -773,15 +1047,21 @@ def publish_daily_ranking_summaries(db, articles, dates, checked_at):
 
 def main():
     ap=argparse.ArgumentParser()
-    ap.add_argument("--mode",choices=["full","logs"],default="full")
+    ap.add_argument("--mode",choices=["full","logs","repair-short"],default="full")
+    ap.add_argument("--repair-apply",action="store_true")
     ap.add_argument("--days",type=int,default=7)
     args=ap.parse_args()
+    if args.repair_apply and args.mode!="repair-short":
+        ap.error("--repair-apply requires --mode repair-short")
     now=datetime.now(KST)
     dates={now.date()-timedelta(days=i) for i in range(max(1,min(args.days,90)))}
     global DB
     DB=firestore.Client(project=PROJECT_ID)
     now_iso=now.isoformat()
     writer=SheetWriter(SHEET_ID)
+    if args.mode=="repair-short":
+        repair_historical_short_bodies(DB,writer,args.repair_apply)
+        return
     run_rows=collect_run_rows(scan_runs(DB,args.mode,dates),now_iso)
     pending_refs=include_pending_feedback(DB,run_rows)
     if args.mode=="logs":
@@ -827,11 +1107,7 @@ def record_run_status(mode,status,detail):
 
 if __name__=="__main__":
     import sys
-    mode="logs" if (
-        "--mode" in sys.argv
-        and sys.argv.index("--mode")+1<len(sys.argv)
-        and sys.argv[sys.argv.index("--mode")+1]=="logs"
-    ) else "full"
+    mode=(sys.argv[sys.argv.index("--mode")+1] if "--mode" in sys.argv and sys.argv.index("--mode")+1<len(sys.argv) else "full")
     try:
         main()
         record_run_status(mode,"success","Completed")

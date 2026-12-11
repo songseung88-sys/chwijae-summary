@@ -17,7 +17,8 @@ def report(status, message):
     try:
         from google.cloud import firestore
         db=firestore.Client(project=os.getenv("GCP_PROJECT_ID") or None)
-        mode="logs" if "logs" in sys.argv[1:] else "full"
+        args=sys.argv[1:]
+        mode=args[args.index("--mode")+1] if "--mode" in args and args.index("--mode")+1<len(args) else "full"
         db.collection("archive_status").document(mode).set({
             "mode":mode,"status":status,
             "detail":str(message)[:1400],
