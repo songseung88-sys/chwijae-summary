@@ -776,6 +776,41 @@ def fetch_idomin_with_intermediate(url):
         pool.clear()
 
 
+def cpbc_public_article(url, page_title):
+    """Read the exact public frontend payload used by the CPBC article page.
+
+    No credentials, no guessed ID, no private endpoints. Only a successfully
+    loaded CPBC article shell may invoke this; verify ID, public-use flag
+    and page title before accepting the frontend's actual contentdata.
+    """
+    parsed = urlparse(url or "")
+    match = re.fullmatch(r"/article/([0-9]{5,12})/?", parsed.path)
+    if (parsed.scheme != "https" or parsed.netloc.lower() != "news.cpbc.co.kr"
+            or not match or not page_title):
+        return None
+    article_id = match.group(1)
+    endpoint = "https://apis.cpbc.co.kr/play-api/1.0/sbs_newsmedia/" + article_id
+    try:
+        response = session.get(endpoint, timeout=15, allow_redirects=False)
+        if response.status_code != 200 or response.url != endpoint:
+            return None
+        info = response.json().get("clip", {}).get("info", {})
+        if (not isinstance(info, dict) or str(info.get("mediaid")) != article_id
+                or info.get("isuse") is not True
+                or similarity(page_title, info.get("title") or "") < 0.8):
+            return None
+        content = info.get("contentdata")
+        if not isinstance(content, str) or not 100 <= len(content) <= 250000:
+            return None
+        soup = BeautifulSoup(content, "html.parser")
+        paragraphs = extract_paragraphs(soup, prefer_full_text=True)
+        if not 100 <= len("\n".join(paragraphs)) <= 80000:
+            return None
+        return paragraphs, clean_text(info.get("reportername"))
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        return None
+
+
 def parse_original(url):
     result = {
         "ok": False,
@@ -885,6 +920,16 @@ def parse_original(url):
             for extra in container.select("p.tip, .article_content_banner"):
                 extra.decompose()
         paragraphs = extract_paragraphs(container, prefer_full_text=True) if (prime_body or bell_body) else extract_paragraphs(container)
+
+        # CPBC's JS article shell has no visible body; its ordinary public
+        # frontend fetches contentdata by the exact article media ID.
+        if not paragraphs and host == "news.cpbc.co.kr" and soup.select_one("#app-cnbc-front") is not None:
+            cpbc = cpbc_public_article(r.url, result["title"])
+            if cpbc:
+                paragraphs, reporter = cpbc
+                result["fetch_variant"] = "PUBLIC_FRONTEND_API"
+                if not result["reporters"]:
+                    result["reporters"] = normalize_reporter_text(reporter, result["publisher"], host)
 
         if not any(contains_target_phrase(p) for p in paragraphs):
             article_body = clean_text(data.get("articleBody"))
