@@ -244,5 +244,44 @@ class PublisherSiteRecovery(unittest.TestCase):
         self.assertNotIn("공개 안내",result["body"])
         self.assertIsNone(c.publisher_body_node(BeautifulSoup(html,"html.parser"),"another.example.com"))
 
+
+    def test_cpbc_public_frontend_payload_identity_and_full_body(self):
+        url="https://news.cpbc.co.kr/article/1177541"
+        endpoint="https://apis.cpbc.co.kr/play-api/1.0/sbs_newsmedia/1177541"
+        title="동시대 선교사들, 브뤼기에르 묘소 찾아 애덕 기렸다"
+        shell="<meta property='og:title' content='"+title+"'><div id='app-cnbc-front'></div>"
+        content="<p>"+("본지 취재 결과 실제 공개된 본문에서 연구 대상 표현을 확인했다. " * 5)+"</p><div>"+("관련 설명에 관한 구체적인 사실을 보도했다. " * 20)+"</div>"
+        api=FakeResponse(200,endpoint)
+        info={"mediaid":"1177541","isuse":True,"title":title,"contentdata":content,"synopsis":"취재를 종합하면 요약 문구는 세지 않는다.","reportername":"이학주"}
+        api.json=lambda:{"clip":{"info":info}}
+        with patch.object(c.session,"get",side_effect=[FakeResponse(200,url,shell),api]) as get:
+            result=c.parse_original(url)
+        self.assertEqual(get.call_count,2)
+        self.assertEqual(get.call_args.args[0],endpoint)
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        self.assertEqual(result["fetch_variant"],"PUBLIC_FRONTEND_API")
+        self.assertEqual(result["phrase_count"],5)
+        self.assertEqual(result["phrase_counts"]["취재를 종합하면"],0)
+        self.assertIn("구체적인 사실",result["body"])
+        self.assertEqual(result["reporters"],"이학주")
+        self.assertEqual(result["final_url"],url)
+        for key,value in (("mediaid","9999999"),("isuse",False),("title","다른 제목의 기사"),("contentdata","")):
+            before=info[key];info[key]=value
+            with patch.object(c.session,"get",side_effect=[FakeResponse(200,url,shell),api]):
+                bad=c.parse_original(url)
+            self.assertEqual(bad["error"],"BODY_NOT_FOUND")
+            info[key]=before
+
+    def test_cpbc_public_payload_only_for_valid_shell_and_host(self):
+        title="실제 공개 기사"
+        for url in ("https://evil.news.cpbc.co.kr/article/1177541","https://news.cpbc.co.kr.evil.net/article/1177541","http://news.cpbc.co.kr/article/1177541","https://news.cpbc.co.kr/article/not_an_id"):
+            with patch.object(c.session,"get") as get:
+                self.assertIsNone(c.cpbc_public_article(url,title))
+                get.assert_not_called()
+        url="https://news.cpbc.co.kr/article/1177541"
+        with patch.object(c.session,"get",return_value=FakeResponse(403,url)) as get:
+            self.assertEqual(c.parse_original(url)["error"],"HTTP_403")
+            get.assert_called_once()
+
 if __name__=="__main__":
     unittest.main()
