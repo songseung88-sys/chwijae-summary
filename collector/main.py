@@ -446,6 +446,8 @@ PUBLISHER_BODY_SELECTORS = {
     "jjan.kr": (".article_txt_container", "#amp_article"),
     # Verified two 2026-12-08 articles: caption-only extraction hid full body.
     "newsprime.co.kr": ("#news_body_area",),
+    # Public thebell article uses BR/text nodes inside the main view.
+    "thebell.co.kr": ("#article_main.viewSection",),
 }
 
 # For these precisely verified article containers, an article without our
@@ -453,7 +455,7 @@ PUBLISHER_BODY_SELECTORS = {
 # It will be correctly classified later as PHRASE_NOT_FOUND instead of
 # being falsely reported as a parser failure.
 CONFIRMED_ARTICLE_CONTAINER_DOMAINS = frozenset((
-    "kbmaeil.com", "news2day.co.kr", "jjan.kr", "newsprime.co.kr",
+    "kbmaeil.com", "news2day.co.kr", "jjan.kr", "newsprime.co.kr", "thebell.co.kr",
 ))
 
 
@@ -686,6 +688,129 @@ def detect_wire_reprint(body, publisher, host):
     return detected, not self_wire
 
 
+# Sectigo-published DV R36 intermediate, validated with openssl against
+# the existing certifi roots in diagnostic run 48703801000. The publisher
+# sends only its leaf certificate. This is NOT a new trust anchor.
+# Source: https://www.sectigo.com/knowledge-base/detail/Sectigo-Public-Intermediates-and-Roots
+# CA distribution: http://crt.sectigo.com/SectigoPublicServerAuthenticationCADVR36.crt
+_IDOMIN_INTERMEDIATE_PEM = """-----BEGIN CERTIFICATE-----
+MIIGTDCCBDSgAwIBAgIQOXpmzCdWNi4NqofKbqvjsTANBgkqhkiG9w0BAQwFADBf
+MQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQD
+Ey1TZWN0aWdvIFB1YmxpYyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBSNDYw
+HhcNMjEwMzIyMDAwMDAwWhcNMzYwMzIxMjM1OTU5WjBgMQswCQYDVQQGEwJHQjEY
+MBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTcwNQYDVQQDEy5TZWN0aWdvIFB1Ymxp
+YyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gQ0EgRFYgUjM2MIIBojANBgkqhkiG9w0B
+AQEFAAOCAY8AMIIBigKCAYEAljZf2HIz7+SPUPQCQObZYcrxLTHYdf1ZtMRe7Yeq
+RPSwygz16qJ9cAWtWNTcuICc++p8Dct7zNGxCpqmEtqifO7NvuB5dEVexXn9RFFH
+12Hm+NtPRQgXIFjx6MSJcNWuVO3XGE57L1mHlcQYj+g4hny90aFh2SCZCDEVkAja
+EMMfYPKuCjHuuF+bzHFb/9gV8P9+ekcHENF2nR1efGWSKwnfG5RawlkaQDpRtZTm
+M64TIsv/r7cyFO4nSjs1jLdXYdz5q3a4L0NoabZfbdxVb+CUEHfB0bpulZQtH1Rv
+38e/lIdP7OTTIlZh6OYL6NhxP8So0/sht/4J9mqIGxRFc0/pC8suja+wcIUna0HB
+pXKfXTKpzgis+zmXDL06ASJf5E4A2/m+Hp6b84sfPAwQ766rI65mh50S0Di9E3Pn
+2WcaJc+PILsBmYpgtmgWTR9eV9otfKRUBfzHUHcVgarub/XluEpRlTtZudU5xbFN
+xx/DgMrXLUAPaI60fZ6wA+PTAgMBAAGjggGBMIIBfTAfBgNVHSMEGDAWgBRWc1hk
+lfmSGrASKgRieaFAFYghSTAdBgNVHQ4EFgQUaMASFhgOr872h6YyV6NGUV3LBycw
+DgYDVR0PAQH/BAQDAgGGMBIGA1UdEwEB/wQIMAYBAf8CAQAwHQYDVR0lBBYwFAYI
+KwYBBQUHAwEGCCsGAQUFBwMCMBsGA1UdIAQUMBIwBgYEVR0gADAIBgZngQwBAgEw
+VAYDVR0fBE0wSzBJoEegRYZDaHR0cDovL2NybC5zZWN0aWdvLmNvbS9TZWN0aWdv
+UHVibGljU2VydmVyQXV0aGVudGljYXRpb25Sb290UjQ2LmNybDCBhAYIKwYBBQUH
+AQEEeDB2ME8GCCsGAQUFBzAChkNodHRwOi8vY3J0LnNlY3RpZ28uY29tL1NlY3Rp
+Z29QdWJsaWNTZXJ2ZXJBdXRoZW50aWNhdGlvblJvb3RSNDYucDdjMCMGCCsGAQUF
+BzABhhdodHRwOi8vb2NzcC5zZWN0aWdvLmNvbTANBgkqhkiG9w0BAQwFAAOCAgEA
+YtOC9Fy+TqECFw40IospI92kLGgoSZGPOSQXMBqmsGWZUQ7rux7cj1du6d9rD6C8
+ze1B2eQjkrGkIL/OF1s7vSmgYVafsRoZd/IHUrkoQvX8FZwUsmPu7amgBfaY3g+d
+q1x0jNGKb6I6Bzdl6LgMD9qxp+3i7GQOnd9J8LFSietY6Z4jUBzVoOoz8iAU84OF
+h2HhAuiPw1ai0VnY38RTI+8kepGWVfGxfBWzwH9uIjeooIeaosVFvE8cmYUB4TSH
+5dUyD0jHct2+8ceKEtIoFU/FfHq/mDaVnvcDCZXtIgitdMFQdMZaVehmObyhRdDD
+4NQCs0gaI9AAgFj4L9QtkARzhQLNyRf87Kln+YU0lgCGr9HLg3rGO8q+Y4ppLsOd
+unQZ6ZxPNGIfOApbPVf5hCe58EZwiWdHIMn9lPP6+F404y8NNugbQixBber+x536
+WrZhFZLjEkhp7fFXf9r32rNPfb74X/U90Bdy4lzp3+X1ukh1BuMxA/EEhDoTOS3l
+7ABvc7BYSQubQ2490OcdkIzUh3ZwDrakMVrbaTxUM2p24N6dB+ns2zptWCva6jzW
+r8IWKIMxzxLPv5Kt3ePKcUdvkBU/smqujSczTzzSjIoR5QqQA6lN1ZRSnuHIWCvh
+JEltkYnTAH41QJ6SAWO66GrrUESwN/cgZzL4JLEqz1Y=
+-----END CERTIFICATE-----
+"""
+
+def idomin_missing_issuer(url, error):
+    """Only this publisher's HTTPS article, only missing issuer failures."""
+    p = urlparse(url or "")
+    return (
+        p.scheme == "https"
+        and p.netloc.lower() in ("www.idomin.com", "idomin.com")
+        and p.path == "/news/articleView.html"
+        and bool(re.fullmatch(r"[0-9]+", parse_qs(p.query).get("idxno", [""])[0]))
+        and isinstance(error, requests.exceptions.SSLError)
+        and "unable to get local issuer certificate" in str(error).lower()
+    )
+
+
+def fetch_idomin_with_intermediate(url):
+    """Complete the chain locally while requiring a trusted root and hostname.
+    Never follow redirects with this host-specific context or change the
+    default requests session. Fail closed for other certificate errors.
+    """
+    import certifi
+    import ssl
+    import urllib3
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+        ctx.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+    ctx.load_verify_locations(cadata=_IDOMIN_INTERMEDIATE_PEM)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    pool = urllib3.PoolManager(ssl_context=ctx, cert_reqs=ssl.CERT_REQUIRED)
+    try:
+        raw = pool.request("GET", url, headers=dict(session.headers),
+                           redirect=False, retries=False, timeout=20)
+        if raw.status != 200:
+            return None
+        # Adapt the validated public HTTP response to the normal parser.
+        result = requests.Response()
+        result.status_code = raw.status
+        result.url = url
+        result.headers = requests.structures.CaseInsensitiveDict(raw.headers)
+        result._content = raw.data
+        result.encoding = requests.utils.get_encoding_from_headers(result.headers)
+        return result
+    finally:
+        pool.clear()
+
+
+def cpbc_public_article(url, page_title):
+    """Read the exact public frontend payload used by the CPBC article page.
+
+    No credentials, no guessed ID, no private endpoints. Only a successfully
+    loaded CPBC article shell may invoke this; verify ID, public-use flag
+    and page title before accepting the frontend's actual contentdata.
+    """
+    parsed = urlparse(url or "")
+    match = re.fullmatch(r"/article/([0-9]{5,12})/?", parsed.path)
+    if (parsed.scheme != "https" or parsed.netloc.lower() != "news.cpbc.co.kr"
+            or not match or not page_title):
+        return None
+    article_id = match.group(1)
+    endpoint = "https://apis.cpbc.co.kr/play-api/1.0/sbs_newsmedia/" + article_id
+    try:
+        response = session.get(endpoint, timeout=15, allow_redirects=False)
+        if response.status_code != 200 or response.url != endpoint:
+            return None
+        info = response.json().get("clip", {}).get("info", {})
+        if (not isinstance(info, dict) or str(info.get("mediaid")) != article_id
+                or info.get("isuse") is not True
+                or similarity(page_title, info.get("title") or "") < 0.8):
+            return None
+        content = info.get("contentdata")
+        if not isinstance(content, str) or not 100 <= len(content) <= 250000:
+            return None
+        soup = BeautifulSoup(content, "html.parser")
+        paragraphs = extract_paragraphs(soup, prefer_full_text=True)
+        if not 100 <= len("\n".join(paragraphs)) <= 80000:
+            return None
+        return paragraphs, clean_text(info.get("reportername"))
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        return None
+
+
 def parse_original(url):
     result = {
         "ok": False,
@@ -710,7 +835,18 @@ def parse_original(url):
         return result
 
     try:
-        r = session.get(url, timeout=20, allow_redirects=True)
+        try:
+            r = session.get(url, timeout=20, allow_redirects=True)
+        except requests.exceptions.SSLError as exc:
+            if not idomin_missing_issuer(url, exc):
+                raise
+            try:
+                r = fetch_idomin_with_intermediate(url)
+            except Exception:
+                raise exc
+            if r is None:
+                raise exc
+            result["fetch_variant"] = "VERIFIED_INTERMEDIATE"
         result["status_code"] = r.status_code
         result["final_url"] = r.url
         # Businesspost blocks the public desktop host in our collector runtime,
@@ -777,7 +913,23 @@ def parse_original(url):
         # Prime uses BR/text nodes for article copy and a P for image captions.
         # A matching caption must not short-circuit extraction of the full body.
         prime_body = (host == "newsprime.co.kr" or host.endswith(".newsprime.co.kr")) and container is not None and container.get("id") == "news_body_area"
-        paragraphs = extract_paragraphs(container, prefer_full_text=True) if prime_body else extract_paragraphs(container)
+        bell_body = (host == "thebell.co.kr" or host.endswith(".thebell.co.kr")) and container is not None and container.get("id") == "article_main"
+        if bell_body:
+            # The public/free article container also includes a release notice
+            # and an ad banner; keep editorial copy, exclude those UI elements.
+            for extra in container.select("p.tip, .article_content_banner"):
+                extra.decompose()
+        paragraphs = extract_paragraphs(container, prefer_full_text=True) if (prime_body or bell_body) else extract_paragraphs(container)
+
+        # CPBC's JS article shell has no visible body; its ordinary public
+        # frontend fetches contentdata by the exact article media ID.
+        if not paragraphs and host == "news.cpbc.co.kr" and soup.select_one("#app-cnbc-front") is not None:
+            cpbc = cpbc_public_article(r.url, result["title"])
+            if cpbc:
+                paragraphs, reporter = cpbc
+                result["fetch_variant"] = "PUBLIC_FRONTEND_API"
+                if not result["reporters"]:
+                    result["reporters"] = normalize_reporter_text(reporter, result["publisher"], host)
 
         if not any(contains_target_phrase(p) for p in paragraphs):
             article_body = clean_text(data.get("articleBody"))

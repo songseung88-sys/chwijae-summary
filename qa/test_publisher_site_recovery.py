@@ -188,5 +188,100 @@ class PublisherSiteRecovery(unittest.TestCase):
               "<meta itemprop='articleBody' content='"+KBSM_TEXT+"'></head><body></body></html>")
         self.assertIsNone(c.publisher_body_node(BeautifulSoup(html,"html.parser"),"www.kbsm.net"))
 
+
+    def test_idomin_missing_intermediate_is_narrow_and_verified(self):
+        import requests
+        url="https://www.idomin.com/news/articleView.html?idxno=2021734"
+        issuer_error=requests.exceptions.SSLError("unable to get local issuer certificate")
+        self.assertTrue(c.idomin_missing_issuer(url,issuer_error))
+        for wrong in (
+            "https://evil.idomin.com/news/articleView.html?idxno=2021734",
+            "https://www.idomin.com.evil.net/news/articleView.html?idxno=2021734",
+            "http://www.idomin.com/news/articleView.html?idxno=2021734",
+            "https://www.idomin.com/news/articleView.html?idxno=x",
+            "https://www.idomin.com:444/news/articleView.html?idxno=2021734",
+        ):
+            self.assertFalse(c.idomin_missing_issuer(wrong,issuer_error))
+        self.assertFalse(c.idomin_missing_issuer(url,requests.exceptions.SSLError("certificate has expired")))
+        self.assertFalse(c.idomin_missing_issuer(url,requests.exceptions.SSLError("hostname mismatch")))
+        text="경남도민일보 취재를 종합하면 해당 사안에 대한 조사 결과가 나왔다. " * 5
+        html="<article><p>"+text+"</p></article>"
+        with patch.object(c.session,"get",side_effect=issuer_error), patch.object(c,"fetch_idomin_with_intermediate",return_value=FakeResponse(200,url,html)) as fetch:
+            result=c.parse_original(url)
+        fetch.assert_called_once_with(url)
+        self.assertEqual(result["fetch_variant"],"VERIFIED_INTERMEDIATE")
+        self.assertEqual(result["phrase_count"],5)
+        with patch.object(c.session,"get",side_effect=issuer_error), patch.object(c,"fetch_idomin_with_intermediate",side_effect=Exception("chain failed")):
+            self.assertEqual(c.parse_original(url)["error"],"REQUEST_ERROR:SSLError")
+
+    def test_idomin_context_keeps_root_and_hostname_verification(self):
+        import ssl
+        from types import SimpleNamespace
+        url="https://www.idomin.com/news/articleView.html?idxno=2021734"
+        with patch("urllib3.PoolManager") as factory:
+            factory.return_value.request.return_value=SimpleNamespace(status=200,data=b"public html",headers={"Content-Type":"text/html"})
+            r=c.fetch_idomin_with_intermediate(url)
+            ctx=factory.call_args.kwargs["ssl_context"]
+            self.assertEqual(ctx.verify_mode,ssl.CERT_REQUIRED)
+            self.assertTrue(ctx.check_hostname)
+            if hasattr(ssl,"VERIFY_X509_PARTIAL_CHAIN"):
+                self.assertFalse(ctx.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
+            self.assertFalse(factory.return_value.request.call_args.kwargs["redirect"])
+            self.assertEqual(r.content,b"public html")
+            factory.return_value.clear.assert_called_once()
+
+    def test_thebell_article_main_mixed_br_and_paragraphs(self):
+        url="https://www.thebell.co.kr/front/newsview.asp?code=0405&key=202612081206319960103889"
+        text="취재를 종합하면 회사는 신규 계약의 구체적인 내용을 검토 중인 것으로 알려졌다. " * 3
+        tail="계약 이후 생산 준비와 연구 개발 투자가 이어질 예정이다. " * 20
+        html="<div id='article_main' class='viewSection'><p class='tip'>공개 안내입니다.</p><p>"+text+"</p>"+tail+"<br>"+tail+"<div class='article_content_banner'>관련 기사 취재를 종합하면 광고 문구입니다.</div></div>"
+        with patch.object(c.session,"get",return_value=FakeResponse(200,url,html)):
+            result=c.parse_original(url)
+        self.assertGreater(len(result["body"]),500)
+        self.assertIn("생산 준비",result["body"])
+        self.assertEqual(result["phrase_count"],3)
+        self.assertNotIn("광고 문구",result["body"])
+        self.assertNotIn("공개 안내",result["body"])
+        self.assertIsNone(c.publisher_body_node(BeautifulSoup(html,"html.parser"),"another.example.com"))
+
+
+    def test_cpbc_public_frontend_payload_identity_and_full_body(self):
+        url="https://news.cpbc.co.kr/article/1177541"
+        endpoint="https://apis.cpbc.co.kr/play-api/1.0/sbs_newsmedia/1177541"
+        title="동시대 선교사들, 브뤼기에르 묘소 찾아 애덕 기렸다"
+        shell="<meta property='og:title' content='"+title+"'><div id='app-cnbc-front'></div>"
+        content="<p>"+("본지 취재 결과 실제 공개된 본문에서 연구 대상 표현을 확인했다. " * 5)+"</p><div>"+("관련 설명에 관한 구체적인 사실을 보도했다. " * 20)+"</div>"
+        api=FakeResponse(200,endpoint)
+        info={"mediaid":"1177541","isuse":True,"title":title,"contentdata":content,"synopsis":"취재를 종합하면 요약 문구는 세지 않는다.","reportername":"이학주"}
+        api.json=lambda:{"clip":{"info":info}}
+        with patch.object(c.session,"get",side_effect=[FakeResponse(200,url,shell),api]) as get:
+            result=c.parse_original(url)
+        self.assertEqual(get.call_count,2)
+        self.assertEqual(get.call_args.args[0],endpoint)
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        self.assertEqual(result["fetch_variant"],"PUBLIC_FRONTEND_API")
+        self.assertEqual(result["phrase_count"],5)
+        self.assertEqual(result["phrase_counts"]["취재를 종합하면"],0)
+        self.assertIn("구체적인 사실",result["body"])
+        self.assertEqual(result["reporters"],"이학주")
+        self.assertEqual(result["final_url"],url)
+        for key,value in (("mediaid","9999999"),("isuse",False),("title","다른 제목의 기사"),("contentdata","")):
+            before=info[key];info[key]=value
+            with patch.object(c.session,"get",side_effect=[FakeResponse(200,url,shell),api]):
+                bad=c.parse_original(url)
+            self.assertEqual(bad["error"],"BODY_NOT_FOUND")
+            info[key]=before
+
+    def test_cpbc_public_payload_only_for_valid_shell_and_host(self):
+        title="실제 공개 기사"
+        for url in ("https://evil.news.cpbc.co.kr/article/1177541","https://news.cpbc.co.kr.evil.net/article/1177541","http://news.cpbc.co.kr/article/1177541","https://news.cpbc.co.kr/article/not_an_id"):
+            with patch.object(c.session,"get") as get:
+                self.assertIsNone(c.cpbc_public_article(url,title))
+                get.assert_not_called()
+        url="https://news.cpbc.co.kr/article/1177541"
+        with patch.object(c.session,"get",return_value=FakeResponse(403,url)) as get:
+            self.assertEqual(c.parse_original(url)["error"],"HTTP_403")
+            get.assert_called_once()
+
 if __name__=="__main__":
     unittest.main()
