@@ -100,3 +100,16 @@ class Tests(unittest.TestCase):
         with patch.object(client,'get',return_value=(self.base+'?page=2',page)) as call:
             p.page_after(client,cfg,self.base,self.base+'?wrong=2',set(),set(),2,{'trace':[]})
             call.assert_called_once_with(self.base+'?page=2')
+    def test_front_page_never_passes(self):
+        def front(_,u):
+            if 'articleView' in u:
+                return u,p.read_html(('<html><time datetime="2026-12-23"></time><div id="article-view-content-div">'+u+('홈 화면 기사입니다. '*25)+'</div></html>').encode(),'')
+            return 'https://'+self.cfg['host']+'/',p.read_html((''.join(f'<a href="/news/articleView.html?idxno={n}">기사</a>' for n in range(5))).encode(),'')
+        with tempfile.TemporaryDirectory() as td,patch.object(p.Client,'get',front),redirect_stdout(StringIO()):
+            r=p.run(self.cfg,6,2,'2026-12-23',Path(td))
+            self.assertEqual(r['body'],3)
+            self.assertEqual(r['state'],'CHECK')
+            self.assertEqual(r['reason'],'HOME_ONLY')
+    def test_menu_without_script(self):
+        root=p.read_html('<button data-url="/news/articleList.html">전체뉴스 보기</button>'.encode(),'')
+        self.assertTrue(p.listing(root,'https://'+self.cfg['host']+'/',self.cfg,self.hosts)[2])
