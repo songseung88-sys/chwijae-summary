@@ -17,15 +17,7 @@ jobs:
       max-parallel: 2
       fail-fast: false
       matrix:
-        include:
-          - batch: routes
-            ids: '7,22,24,27,32,36,41,44,46,51,53,57,63,68,72,76,77,87,91,92,97,99'
-            pages: 2
-            cap: 6
-          - batch: depth
-            ids: '2,4,6,9,35,65,81,94'
-            pages: 16
-            cap: 100
+        first: [1, 51]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,14 +30,12 @@ jobs:
       - run: python -m unittest discover -s daily_press
       - name: Public HTML sample
         env:
-          IDS: ${{ matrix.ids }}
-          PAGES: ${{ matrix.pages }}
-          CAP: ${{ matrix.cap }}
-        run: python daily_press/probe.py --ids "$IDS" --workers 8 --limit "$CAP" --pages "$PAGES" --day 2026-12-23
+          FIRST: ${{ matrix.first }}
+        run: python daily_press/probe.py --start "$FIRST" --end "$((FIRST+49))" --ids "3,5,16,17,19,20,23,28,32,34,38,39,40,45,48,49,52,54,55,60,64,66,67,72,73,74,78,79,84,85,88,90,98" --workers 6 --limit 6 --pages 2 --day 2026-12-23
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: check-${{ matrix.batch }}
+          name: menu-${{ matrix.first }}
           path: probe-results/*.json
           retention-days: 3
           if-no-files-found: error
