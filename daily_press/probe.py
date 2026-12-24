@@ -28,7 +28,7 @@ TRACK = re.compile(r'^(?:utm_.*|fbclid|gclid|referrer|naver|from|wlog_tag\d*)$',
 MENU = ['전체기사','전체기사보기','최신기사','최신뉴스','전체뉴스','뉴스전체','기사전체','실시간뉴스','전체기사목록','실시간','속보']
 HARD = {'ROBOTS','POLICY','HTTP401','HTTP403','HTTP429','UNSAFE','CHALLENGE','DELAY'}
 MIN_CHARS = 180
-MAX_BYTES = 3_000_000
+MAX_BYTES = 5_000_000
 
 class Stop(Exception):
     pass
@@ -173,8 +173,8 @@ class Client:
 def listing(root, url, cfg, hosts, number=1):
     rx = re.compile(cfg['article_regex'], re.I)
     nav, found, more = [],{},[]
-    for a in root.xpath('//a[@href]'):
-        u = link(url,a.get('href'),hosts)
+    for a in root.xpath('//a[@href or @data-href or @data-url] | //button[@data-url or @data-href]'):
+        u = next((v for v in (link(url,a.get(k),hosts) for k in ('href','data-url','data-href')) if v), '')
         if not u or u==url:
             continue
         label = ''.join(a.text_content().split())
@@ -190,6 +190,10 @@ def listing(root, url, cfg, hosts, number=1):
             nav.append((20,u))
         if label in MENU and not rx.search(u):
             nav.append((MENU.index(label),u))
+        elif re.fullmatch(r'(?:뉴스|기사)?(?:전체|최신|실시간|속보)(?:뉴스|기사|글)?(?:더)?(?:보기|모아보기|목록)?[→+>›]*',label) and not rx.search(u):
+            nav.append((12,u))
+        elif re.search(r'/(?:latest(?:[-_]?(?:news|article|list))?|news(?:all|[-_]?(?:list|flash))|all[-_]?(?:news|articles)|breaking[-_]?news|list/all)(?:\.\w+)?/?$',urlsplit(u).path,re.I) and not rx.search(u):
+            nav.append((15,u))
         if rx.search(u) and not a.xpath('ancestor::aside|ancestor::footer|ancestor::nav|ancestor::header'):
             found.setdefault(u,None)
         elif (label==str(number+1) or 'next' in (a.get('rel') or '').split()
@@ -365,6 +369,7 @@ def get_list(client,cfg):
     home = 'https://'+urlsplit(entry).hostname+'/'
     attempted = set()
     reason = 'MENU'
+    fallback = None
     for url in dict.fromkeys((entry,home)):
         if url in attempted:
             continue
@@ -377,6 +382,12 @@ def get_list(client,cfg):
                 raise
             continue
         found,nxt,menus = listing(root,base,cfg,client.hosts)
+        if urlsplit(base).path=='/' and not urlsplit(base).query:
+            cfg['_home'] = len(found)
+            cfg['_menus'] = len(menus)
+            cfg['_anchors'] = len(root.xpath('//a[@href]'))
+            if found:
+                fallback = (base,found,'')
         if found and (urlsplit(base).path!='/' or urlsplit(base).query):
             cfg['_total']=list_total(root)
             return base,found,nxt
@@ -386,7 +397,7 @@ def get_list(client,cfg):
             try:
                 page,root = client.get(u)
                 found,nxt,_ = listing(root,page,cfg,client.hosts)
-                if found:
+                if found and (urlsplit(page).path!='/' or urlsplit(page).query):
                     cfg['_total']=list_total(root)
                     return page,found,nxt
                 reason = 'LINKS'
@@ -394,6 +405,14 @@ def get_list(client,cfg):
                 if str(exc) in HARD:
                     raise
                 reason = str(exc)
+    if fallback:
+        cfg['_only_home'] = True
+        return fallback
+    if '_home' in cfg:
+        if cfg['_anchors']<5:
+            reason='SPARSE'
+        elif not cfg['_home']:
+            reason='LINKS'
     raise Stop(reason)
 
 def get_path(url):
@@ -413,8 +432,12 @@ def run(cfg, limit, pages, day, out):
     try:
         base,found,nxt = get_list(client,cfg)
         row['entry'] = get_path(base)
+        if cfg.get('_only_home'):
+            issues.append('HOME_ONLY')
         for p in range(1,pages+1):
             if p>1:
+                if cfg.get('_only_home'):
+                    break
                 base,found,nxt = page_after(client,cfg,base,nxt,visited,seen,p,row)
             visited.add(base)
             fresh = []
@@ -497,6 +520,9 @@ def run(cfg, limit, pages, day, out):
         issues.insert(0,'PARSER_'+type(exc).__name__)
     finally:
         client.client.close()
+    for k in ('home','menus','anchors'):
+        if '_'+k in cfg:
+            row[k]=cfg['_'+k]
     row['reason'] = ','.join(dict.fromkeys(issues))[:90]
     if row['weak'] and 'OVERLAP' not in row['reason']:
         row['reason'] += ',OVERLAP'
