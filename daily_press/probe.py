@@ -178,6 +178,16 @@ def listing(root, url, cfg, hosts, number=1):
         if not u or u==url:
             continue
         label = ''.join(a.text_content().split())
+        for attr in ('title','aria-label'):
+            alt = ''.join((a.get(attr) or '').split())
+            if alt in MENU:
+                label = alt
+        if label.endswith('바로가기'):
+            label = label[:-4]
+        if re.fullmatch(r'(전체기사|최신기사|최신뉴스|전체뉴스|실시간뉴스)(더보기|보기|목록|[>+›→])+',label):
+            label = re.match(r'(전체기사|최신기사|최신뉴스|전체뉴스|실시간뉴스)',label)[1]
+        if re.fullmatch(r'/(?:all-news|latest|latest-news|breakingnews|newest/articles|news/all|news/latest|news/list|news/section_list_all\.html)/?',urlsplit(u).path,re.I):
+            nav.append((20,u))
         if label in MENU and not rx.search(u):
             nav.append((MENU.index(label),u))
         if rx.search(u) and not a.xpath('ancestor::aside|ancestor::footer|ancestor::nav|ancestor::header'):
@@ -187,7 +197,64 @@ def listing(root, url, cfg, hosts, number=1):
             if urlsplit(url).path.rstrip('/') == urlsplit(u).path.rstrip('/') or (
                 urlsplit(url).path!='/' and urlsplit(u).path.startswith(urlsplit(url).path.rstrip('/')+'/')):
                 more.append((0 if label==str(number+1) else 1,u))
+    # Prefer the main list to sticky sidebar cards. Retain old behaviour as fallback.
+    if urlsplit(url).path.lower()=='/news/articlelist.html':
+        stream = root.xpath('//*[@id="section-list" or @id="article-list" or @id="section-list-content" or @id="article-list-content"]')
+        for box in stream:
+            scoped = dict.fromkeys(link(url,v,hosts) for v in box.xpath('.//a/@href'))
+            selected = [v for v in scoped if v in found]
+            if len(selected)>=3:
+                found = dict.fromkeys(selected)
+                break
     return list(found), min(more,default=(9,''))[1], sorted(set(nav))
+
+def news_list_url(url, page, view=''):
+    u = urlsplit(url)
+    if u.path.lower()!='/news/articlelist.html':
+        return ''
+    params = dict(parse_qsl(u.query,keep_blank_values=False))
+    params['page']=str(page)
+    if view:
+        params['view_type']=view
+    return urlunsplit(('https',u.netloc,u.path,urlencode(params),''))
+
+def page_after(client, cfg, base, nxt, visited, seen, p, row):
+    direct = news_list_url(base,p)
+    options = [('link',nxt),('page',direct),('compact',news_list_url(base,p,'sm'))]
+    if not direct and cfg.get('page_key'):
+        u = urlsplit(base)
+        params = dict(parse_qsl(u.query))
+        params[cfg['page_key']]=str(p)
+        options.append(('parameter',urlunsplit(('https',u.netloc,u.path,urlencode(params),''))))
+    tried = set()
+    best = None
+    for kind,target in options:
+        if not target or target in tried or target in visited:
+            continue
+        tried.add(target)
+        try:
+            resolved,root = client.get(target)
+        except Stop as exc:
+            if str(exc) in HARD or str(exc) not in ('HTTP404','HTTP400'):
+                raise
+            row['trace'].append([p,kind,get_path(target),str(exc),0,0])
+            continue
+        links,after,_ = listing(root,resolved,cfg,client.hosts,p)
+        fresh = sum(v not in seen for v in links)
+        row['trace'].append([p,kind,get_path(target),get_path(resolved),len(links),fresh])
+        if best is None or fresh>best[0]:
+            best = fresh,resolved,links,after,kind
+        if fresh>=max(1,len(links)*0.5) or not direct:
+            break
+    if best is None:
+        raise Stop('PAGER')
+    fresh,resolved,links,after,kind = best
+    row['strategy'] = kind
+    if not fresh:
+        raise Stop('REPEAT')
+    if fresh<len(links)*0.5:
+        row['weak'] = True
+    return resolved,links,after
 
 IDS = ('article-view-content-div','articleBody','article_body','article-body','news_body_area',
        'article_body_area','article-body-content','articleText','article_txt','view_con','newsEndContents',
@@ -232,6 +299,7 @@ def extract(root, cfg):
         if any((tag.get(k) or '').lower() in DATE_KEYS for k in ('property','itemprop','name')):
             dates.append(tag.get('content'))
     dates.extend(root.xpath('//*[@itemprop="datePublished"]/@datetime|//time[not(contains(@class,"modif"))]/@datetime'))
+    dates.extend(root.xpath('//*[@itemprop="datePublished"]/text()|//*[@class="date-published"]/text()|//meta[@name="article:published_time"]/@content'))
     for bad in root.xpath('//script|//style|//nav|//footer|//aside|//figure|//noscript|//iframe|//form|//button|//svg'):
         bad.drop_tree()
     for node in root.xpath('//*[@class or @id]'):
@@ -312,6 +380,7 @@ def run(cfg, limit, pages, day, out):
     row = dict(id=int(cfg['id']),state='CHECK',reason='',requests=0,kb=0,links=0,new=0,
                pages=0,tries=0,body=0,dated=0,hits=0,day_body=0,day_hits=0,old=0,entry='',selector='')
     details, issues = [], []
+    row.update(trace=[],strategy='',weak=False)
     seen, hashes, visited = set(),set(),set()
     client = Client(cfg,row)
     try:
@@ -319,12 +388,7 @@ def run(cfg, limit, pages, day, out):
         row['entry'] = get_path(base)
         for p in range(1,pages+1):
             if p>1:
-                if not nxt or nxt in visited:
-                    issues.append('PAGER')
-                    break
-                base,root = client.get(nxt)
-                found,nxt,_ = listing(root,base,cfg,client.hosts,p)
-                del root
+                base,found,nxt = page_after(client,cfg,base,nxt,visited,seen,p,row)
             visited.add(base)
             fresh = [u for u in found if u not in seen]
             seen.update(found)
@@ -385,6 +449,8 @@ def run(cfg, limit, pages, day, out):
                 break
         if pages>2 and not row.get('past_day'):
             issues.append('LIMIT')
+        if row['weak']:
+            issues.append('OVERLAP')
         if row['body']>=2 and row['body']==row['tries']==row['dated'] and row['new'] and not issues:
             row['state']='PASS'
         elif not row['body']:
@@ -401,10 +467,12 @@ def run(cfg, limit, pages, day, out):
     finally:
         client.client.close()
     row['reason'] = ','.join(dict.fromkeys(issues))[:90]
+    if row['weak'] and 'OVERLAP' not in row['reason']:
+        row['reason'] += ',OVERLAP'
     row['seconds'] = round(time.monotonic()-t,2)
     # Only public article links, date and derived metrics. No HTML, text, titles, or author data.
     (out/f"{row['id']:03}.json").write_text(json.dumps({'summary':row,'items':details},ensure_ascii=False),encoding='utf-8')
-    print('PRESS '+json.dumps(row,ensure_ascii=True,separators=(',',':')),flush=True)
+    print('PRESS '+json.dumps({k:v for k,v in row.items() if k!='trace'},ensure_ascii=True,separators=(',',':')),flush=True)
     return row
 
 def main():
