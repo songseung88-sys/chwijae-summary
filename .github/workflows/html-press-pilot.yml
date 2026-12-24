@@ -17,7 +17,15 @@ jobs:
       max-parallel: 2
       fail-fast: false
       matrix:
-        first: [1, 26, 51, 76]
+        include:
+          - batch: routes
+            ids: '7,22,24,27,32,36,41,44,46,51,53,57,63,68,72,76,77,87,91,92,97,99'
+            pages: 2
+            cap: 6
+          - batch: depth
+            ids: '2,4,6,9,35,65,81,94'
+            pages: 16
+            cap: 100
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,14 +36,16 @@ jobs:
           python-version: '3.12'
       - run: 'python -m pip install --only-binary=:all: -r daily_press/requirements.txt'
       - run: python -m unittest discover -s daily_press
-      - name: Compare corrected list navigation
+      - name: Public HTML sample
         env:
-          FIRST: ${{ matrix.first }}
-        run: python daily_press/probe.py --start "$FIRST" --end "$((FIRST+24))" --ids "2,3,4,5,7,8,9,10,13,14,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,32,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,51,52,53,54,55,56,57,59,60,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,81,82,83,84,85,86,87,88,89,90,91,92,93,94,96,97,98,99" --workers 6 --limit 6 --pages 2 --day 2026-12-23
+          IDS: ${{ matrix.ids }}
+          PAGES: ${{ matrix.pages }}
+          CAP: ${{ matrix.cap }}
+        run: python daily_press/probe.py --ids "$IDS" --workers 8 --limit "$CAP" --pages "$PAGES" --day 2026-12-23
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: recheck-${{ matrix.first }}
+          name: check-${{ matrix.batch }}
           path: probe-results/*.json
           retention-days: 3
           if-no-files-found: error
