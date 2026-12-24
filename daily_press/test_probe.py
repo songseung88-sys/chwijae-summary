@@ -12,7 +12,7 @@ class Tests(unittest.TestCase):
     def setUp(self):
         with (p.HERE/'publishers.tsv').open(encoding='utf-8') as f:
             self.rows=list(csv.DictReader(f,delimiter='\t'))
-        self.cfg=self.rows[1]
+        self.cfg=dict(self.rows[1],page_key='')
         self.hosts={self.cfg['host']}
         self.base=self.cfg['entry']
     def test_routes(self):
@@ -68,11 +68,11 @@ class Tests(unittest.TestCase):
         client=p.Client(self.cfg,{})
         self.addCleanup(client.client.close)
         original=listing_page(self.base)
-        seen=set(p.listing(original[1],self.base,self.cfg,self.hosts)[0])
+        seen={p.article_id(u) for u in p.listing(original[1],self.base,self.cfg,self.hosts)[0]}
         row={'trace':[]}
         with patch.object(client,'get',side_effect=listing_page):
             _,fresh,_=p.page_after(client,self.cfg,self.base,self.base+'?wrong=1',set(),seen,2,row)
-        self.assertFalse(seen.intersection(fresh))
+        self.assertFalse(seen.intersection(map(p.article_id,fresh)))
         self.assertEqual([x[-1] for x in row['trace']],[0,4])
         self.assertEqual(row['strategy'],'page')
     def test_dont_retry_forbidden(self):
@@ -85,3 +85,18 @@ class Tests(unittest.TestCase):
     def test_related_cards_are_excluded(self):
         src='<div id="section-list">'+''.join(f'<a href="/news/articleView.html?idxno={i}">a</a>' for i in range(5))+'</div><a href="/news/articleView.html?idxno=87">ad</a>'
         self.assertEqual(len(p.listing(p.read_html(src.encode(),''),self.base,self.cfg,self.hosts)[0]),5)
+    def test_article_keys_across_pages(self):
+        a='https://www.incheonilbo.com/news/articleView.html?idxno=104'
+        self.assertEqual(p.article_id(a),p.article_id(a+'&page=2'))
+        self.assertNotEqual(p.article_id(a),p.article_id(a+'9'))
+    def test_list_counter(self):
+        root=p.read_html('<h1>전체기사 목록 ( 총 : 1,104,025건)</h1>'.encode(),'')
+        self.assertEqual(p.list_total(root),'1104025')
+    def test_direct_numeric_page(self):
+        cfg=dict(self.cfg,page_key='direct')
+        client=p.Client(cfg,{})
+        self.addCleanup(client.client.close)
+        page=p.read_html(b'<a href="/news/articleView.html?idxno=111">A</a>','')
+        with patch.object(client,'get',return_value=(self.base+'?page=2',page)) as call:
+            p.page_after(client,cfg,self.base,self.base+'?wrong=2',set(),set(),2,{'trace':[]})
+            call.assert_called_once_with(self.base+'?page=2')
