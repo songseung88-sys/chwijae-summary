@@ -60,3 +60,28 @@ class Tests(unittest.TestCase):
             r=p.run(self.cfg,6,2,'2026-12-23',Path(td))
             self.assertEqual(r['state'],'HOLD')
             self.assertEqual(r['tries'],0)
+    def test_repeated_page_is_replaced(self):
+        def listing_page(u):
+            lo=10 if u.endswith('page=2') else 1
+            src=''.join(f'<a href="/news/articleView.html?idxno={i}">Test</a>' for i in range(lo,lo+4))
+            return u,p.read_html(('<div>'+src+'</div>').encode(),'')
+        client=p.Client(self.cfg,{})
+        self.addCleanup(client.client.close)
+        original=listing_page(self.base)
+        seen=set(p.listing(original[1],self.base,self.cfg,self.hosts)[0])
+        row={'trace':[]}
+        with patch.object(client,'get',side_effect=listing_page):
+            _,fresh,_=p.page_after(client,self.cfg,self.base,self.base+'?wrong=1',set(),seen,2,row)
+        self.assertFalse(seen.intersection(fresh))
+        self.assertEqual([x[-1] for x in row['trace']],[0,4])
+        self.assertEqual(row['strategy'],'page')
+    def test_dont_retry_forbidden(self):
+        client=p.Client(self.cfg,{})
+        self.addCleanup(client.client.close)
+        with patch.object(client,'get',side_effect=p.Stop('HTTP403')) as call:
+            with self.assertRaisesRegex(p.Stop,'HTTP403'):
+                p.page_after(client,self.cfg,self.base,self.base+'?x=1',set(),set(),2,{'trace':[]})
+            self.assertEqual(call.call_count,1)
+    def test_related_cards_are_excluded(self):
+        src='<div id="section-list">'+''.join(f'<a href="/news/articleView.html?idxno={i}">a</a>' for i in range(5))+'</div><a href="/news/articleView.html?idxno=87">ad</a>'
+        self.assertEqual(len(p.listing(p.read_html(src.encode(),''),self.base,self.cfg,self.hosts)[0]),5)
