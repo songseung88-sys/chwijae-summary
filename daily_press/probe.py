@@ -208,6 +208,22 @@ def listing(root, url, cfg, hosts, number=1):
                 break
     return list(found), min(more,default=(9,''))[1], sorted(set(nav))
 
+def article_id(url):
+    """A publisher article key is independent of the referring list and its page."""
+    u=urlsplit(url)
+    if u.path.lower()=='/news/articleview.html':
+        for k,v in parse_qsl(u.query):
+            if k.lower()=='idxno' and v.isdigit():
+                return u.hostname + '/idxno/' + v
+    return url
+
+def list_total(root):
+    for value in root.xpath('//input[@name="total"]/@value'):
+        if re.fullmatch(r'\d{2,9}',value):
+            return value
+    match = re.search(r'총\s*[:：]?\s*([\d,]+)\s*건',clean(' '.join(root.itertext()))[:9000])
+    return match[1].replace(',','') if match else ''
+
 def news_list_url(url, page, view=''):
     u = urlsplit(url)
     if u.path.lower()!='/news/articlelist.html':
@@ -221,7 +237,16 @@ def news_list_url(url, page, view=''):
 def page_after(client, cfg, base, nxt, visited, seen, p, row):
     direct = news_list_url(base,p)
     options = [('link',nxt),('page',direct),('compact',news_list_url(base,p,'sm'))]
-    if not direct and cfg.get('page_key'):
+    if direct and cfg.get('page_key')=='extended':
+        clean_page = news_list_url(cfg['entry'],p)
+        total = cfg.get('_total','')
+        options = [('ordered',clean_page+'&sc_order_by=E&view_type=tm')]
+        if total:
+            options.insert(0,('total',clean_page+'&total='+total+'&view_type=sm'))
+        options.append(('link',nxt))
+    elif direct and cfg.get('page_key')=='direct':
+        options = [('page',news_list_url(cfg['entry'],p)),('link',nxt)]
+    if not direct and cfg.get('page_key') and cfg.get('page_key') not in ('direct','extended'):
         u = urlsplit(base)
         params = dict(parse_qsl(u.query))
         params[cfg['page_key']]=str(p)
@@ -240,7 +265,7 @@ def page_after(client, cfg, base, nxt, visited, seen, p, row):
             row['trace'].append([p,kind,get_path(target),str(exc),0,0])
             continue
         links,after,_ = listing(root,resolved,cfg,client.hosts,p)
-        fresh = sum(v not in seen for v in links)
+        fresh = len({article_id(v) for v in links}-seen)
         row['trace'].append([p,kind,get_path(target),get_path(resolved),len(links),fresh])
         if best is None or fresh>best[0]:
             best = fresh,resolved,links,after,kind
@@ -353,6 +378,7 @@ def get_list(client,cfg):
             continue
         found,nxt,menus = listing(root,base,cfg,client.hosts)
         if found and (urlsplit(base).path!='/' or urlsplit(base).query):
+            cfg['_total']=list_total(root)
             return base,found,nxt
         reason = 'MENU' if base.rstrip('/')==home.rstrip('/') else 'LINKS'
         for _,u in [item for item in menus if item[1] not in attempted][:2]:
@@ -361,6 +387,7 @@ def get_list(client,cfg):
                 page,root = client.get(u)
                 found,nxt,_ = listing(root,page,cfg,client.hosts)
                 if found:
+                    cfg['_total']=list_total(root)
                     return page,found,nxt
                 reason = 'LINKS'
             except Stop as exc:
@@ -372,7 +399,7 @@ def get_list(client,cfg):
 def get_path(url):
     u = urlsplit(url)
     params = [(k,v) for k,v in parse_qsl(u.query) if re.fullmatch('[a-zA-Z0-9_-]{1,28}',v) and
-              k.lower() in ('page','p','pg','pageno','pagenum','pagenumber','pageindex','command','ac','type','mode','ca','section','category','code','view_type','sc_section_code')]
+              k.lower() in ('page','p','pg','pageno','pagenum','pagenumber','pageindex','pn','catid','total','sc_order_by','command','ac','type','mode','ca','section','category','code','view_type','sc_section_code')]
     return urlunsplit(('https',u.hostname,u.path,urlencode(params),''))[:220]
 
 def run(cfg, limit, pages, day, out):
@@ -390,8 +417,12 @@ def run(cfg, limit, pages, day, out):
             if p>1:
                 base,found,nxt = page_after(client,cfg,base,nxt,visited,seen,p,row)
             visited.add(base)
-            fresh = [u for u in found if u not in seen]
-            seen.update(found)
+            fresh = []
+            for u in found:
+                key=article_id(u)
+                if key not in seen:
+                    fresh.append(u)
+                    seen.add(key)
             row['pages'] += 1
             row['links' if p==1 else 'new'] += len(fresh)
             if not fresh:
