@@ -1,0 +1,41 @@
+name: Isolated publisher HTML sample
+on:
+  push:
+    branches: ['diagnostic/html-press-pilot-20261224']
+    paths: ['.github/workflows/html-press-pilot.yml']
+permissions:
+  contents: read
+concurrency:
+  group: html-press-pilot
+  cancel-in-progress: false
+jobs:
+  sample:
+    if: github.ref == 'refs/heads/diagnostic/html-press-pilot-20261224'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        first: [1, 26, 51, 76]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: daily_press
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --only-binary=:all: -r daily_press/requirements.txt
+      - run: python -m unittest discover -s daily_press
+      - name: Public HTML sample
+        env:
+          FIRST: ${{ matrix.first }}
+        run: python daily_press/probe.py --start "$FIRST" --end "$((FIRST+24))" --workers 6 --limit 6 --pages 2 --day 2026-12-23
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: press-${{ matrix.first }}
+          path: probe-results/*.json
+          retention-days: 3
+          if-no-files-found: error
