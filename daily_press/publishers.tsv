@@ -5,7 +5,7 @@ id	host	entry	article_regex	body_xpath	page_key
 4	www.joongboo.com	https://www.joongboo.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		direct
 5	www.etoday.co.kr	https://www.etoday.co.kr/news/list/	/news/view/\d+		page
 6	www.khan.co.kr	https://www.khan.co.kr/newest/articles?page=1	/article/\d+		page
-7	www.greened.kr	https://www.greened.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+7	www.greened.kr	https://www.greened.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 8	www.newsis.com	https://www.newsis.com/realnews/	/view/(?:NISX|\?id=NISX)		
 9	www.kado.net	https://www.kado.net/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		direct
 10	www.kyeonggi.com	https://www.kyeonggi.com/list/66	/article/\d+		page
@@ -20,62 +20,62 @@ id	host	entry	article_regex	body_xpath	page_key
 19	www.chosun.com	https://www.chosun.com/list/	/\d{4}/\d{2}/\d{2}/[A-Za-z0-9]{8}		page
 20	www.asiatoday.co.kr	https://www.asiatoday.co.kr/kn/list.php	/view\.php\?key=		page
 21	www.kmib.co.kr	https://www.kmib.co.kr/	/(?:article/\d+|article/view.asp\?)		page
-22	www.incheontoday.com	https://www.incheontoday.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+22	www.incheontoday.com	https://www.incheontoday.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 23	www.fnnews.com	https://www.fnnews.com/news/list	/news/\d+		page
-24	www.labortoday.co.kr	https://www.labortoday.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+24	www.labortoday.co.kr	https://www.labortoday.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 25	www.hani.co.kr	https://www.hani.co.kr/arti/list.html	/arti/.*\d+\.html		page
 26	www.kookje.co.kr	https://www.kookje.co.kr/news2011/asp/list.asp	/newsbody\.asp\?	//*[@id="news_body_area" or @id="newsbody" or @id="article_text" or @id="news_textArea" or @class="news_article"]	page
-27	www.gokorea.kr	https://www.gokorea.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+27	www.gokorea.kr	https://www.gokorea.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 28	www.sedaily.com	https://www.sedaily.com/NewsList/All	/article/[a-z0-9]{5,}		page
 29	www.ksilbo.co.kr	https://www.ksilbo.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		direct
 30	www.newspim.com	https://www.newspim.com/news/lists	/news/view/\d+		page
 31	www.newstomato.com	https://www.newstomato.com/	/readnews\.aspx\?		
-32	www.namdonews.com	https://www.namdonews.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+32	www.namdonews.com	https://www.namdonews.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 33	www.kukinews.com	https://www.kukinews.com/	/article/view/		
 34	www.mk.co.kr	https://www.mk.co.kr/news/all/?page=1	/(?:article/|news/[^/]+/)\d+		page
 35	www.sisajournal.com	https://www.sisajournal.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		direct
-36	www.topstarnews.net	https://www.topstarnews.net/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+36	www.topstarnews.net	https://www.topstarnews.net/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 37	www.mt.co.kr	https://www.mt.co.kr/	/\d{4}/\d{2}/\d{2}/\d+		page
 38	www.joongang.co.kr	https://www.joongang.co.kr/article?page=1	/article/[a-z0-9]{5,}		page
 39	www.seoul.co.kr	https://www.seoul.co.kr/newsList/	/news/.+/\d{8}		page
 40	www.munhwa.com	https://www.munhwa.com/news/all	/article/[a-z0-9]{5,}		page
-41	www.1conomynews.co.kr	https://www.1conomynews.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+41	www.1conomynews.co.kr	https://www.1conomynews.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 42	www.imaeil.com	https://www.imaeil.com/news	/page/view/		page
 43	www.ekn.kr	https://www.ekn.kr/	/view\.php\?key=		page
-44	www.womennews.co.kr	https://www.womennews.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+44	www.womennews.co.kr	https://www.womennews.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 45	www.ajunews.com	https://www.ajunews.com/	/view/\d+		
-46	www.todaykorea.co.kr	https://www.todaykorea.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+46	www.todaykorea.co.kr	https://www.todaykorea.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 47	www.newdaily.co.kr	https://www.newdaily.co.kr/news/section_list_all.html?catid=all&pn=1	/data/html/\d		pn
 48	news.tf.co.kr	https://news.tf.co.kr/list/news	/read/.+\.htm		page
 49	news.kbs.co.kr	https://news.kbs.co.kr/news/pc/list/list.html	/view\.do\?[^#]*ncd=		page
 50	view.asiae.co.kr	https://www.asiae.co.kr/	/article/[a-z0-9]{5,}		
-51	www.bloter.net	https://www.bloter.net/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+51	www.bloter.net	https://www.bloter.net/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 52	www.segye.com	https://www.segye.com/newsList	/newsview/\d+		page
-53	www.shinailbo.co.kr	https://www.shinailbo.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+53	www.shinailbo.co.kr	https://www.shinailbo.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 54	www.pressian.com	https://www.pressian.com/pages/news_list	/pages/articles/		page
 55	www.busan.com	https://www.busan.com/newsList	/view\.php\?code=		page
 56	www.dailian.co.kr	https://www.dailian.co.kr/news/list	/news/view/		page
-57	www.gjdream.com	https://www.gjdream.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+57	www.gjdream.com	https://www.gjdream.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 58	news.mtn.co.kr	https://news.mtn.co.kr/	/article/[a-z0-9]{5,}		
 59	www.inews24.com	https://www.inews24.com/list	/view/\d+		page
 60	www.ohmynews.com	https://www.ohmynews.com/NWS_Web/ArticlePage/Total_Article.aspx	/at_pg\.aspx\?[^#]*cntn_cd=	//*[@id="article_body" or @id="art_body" or @id="articleBody" or @class="article_view" or @id="article-body"]	page
 61	weekly.hankooki.com	https://weekly.hankooki.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 62	www.jnilbo.com	https://www.jnilbo.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		direct
-63	www.womaneconomy.co.kr	https://www.womaneconomy.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+63	www.womaneconomy.co.kr	https://www.womaneconomy.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 64	www.wikitree.co.kr	https://www.wikitree.co.kr/articles	/articles/\d+		page
 65	www.economytalk.kr	https://www.economytalk.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		direct
 66	www.jjan.kr	https://www.jjan.kr/list	/article/[a-z0-9]{5,}		page
 67	news.tvchosun.com	https://news.tvchosun.com/list.html	/data/html_dir/		page
-68	www.e-science.co.kr	https://www.e-science.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+68	www.e-science.co.kr	https://www.e-science.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 69	ilyo.co.kr	https://ilyo.co.kr/	[?&]ac=article_view		page
 70	www.ebn.co.kr	https://www.ebn.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		direct
 71	www.knnews.co.kr	https://www.knnews.co.kr/news/articleList.php	/news/articleview\.php\?	//*[@id="articleBody" or @class="articleBody" or @class="article-view-content" or @id="article_view_contents"]	page
-72	www.dynews.co.kr	https://www.dynews.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+72	www.dynews.co.kr	https://www.dynews.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 73	www.sidae.com	https://www.sidae.com/list	/article/[a-z0-9]{5,}		page
 74	www.yeongnam.com	https://www.yeongnam.com/web/list.php	/view\.php\?		page
 75	isplus.com	https://isplus.com/	/article/view/	//*[@class="article-body" or @class="article_body" or @id="article-view-content-div" or @class="article-view-content"]	page
-76	www.ftoday.co.kr	https://www.ftoday.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
-77	news.unn.net	https://news.unn.net/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+76	www.ftoday.co.kr	https://www.ftoday.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
+77	news.unn.net	https://news.unn.net/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 78	www.mdilbo.com	https://www.mdilbo.com/list	/detail/		page
 79	www.kyeongin.com	https://www.kyeongin.com/list	/article/[a-z0-9]{5,}		page
 80	www.hankyung.com	https://www.hankyung.com/all-news	/article/[a-z0-9]{5,}		
@@ -85,17 +85,17 @@ id	host	entry	article_regex	body_xpath	page_key
 84	www.huffingtonpost.kr	https://www.huffingtonpost.kr/news	/article/[a-z0-9]{5,}		page
 85	www.osen.co.kr	https://www.osen.co.kr/article/list	/article/[a-z0-9]{5,}		page
 86	biz.newdaily.co.kr	https://biz.newdaily.co.kr/news/section_list_all.html?catid=all&pn=1	/data/html/\d		pn
-87	www.sisaweek.com	https://www.sisaweek.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+87	www.sisaweek.com	https://www.sisaweek.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 88	news.jtbc.co.kr	https://news.jtbc.co.kr/section/latest	/article/[a-z0-9]{5,}		page
 89	www.viva100.com	https://www.viva100.com/list	/article/[a-z0-9]{5,}	//*[@class="news_content"]	page
 90	mbn.mk.co.kr	https://www.mbn.co.kr/pages/news/newsAll.php	/newsview\.php\?		page
-91	www.ppss.kr	https://www.ppss.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
-92	www.tleaves.co.kr	https://www.tleaves.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+91	www.ppss.kr	https://www.ppss.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
+92	www.tleaves.co.kr	https://www.tleaves.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 93	www.yonhapnewstv.co.kr	https://www.yonhapnewstv.co.kr/news	/news/[A-Z0-9]{7}		page
 94	www.hansbiz.co.kr	https://www.hansbiz.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		direct
 95	www.news2day.co.kr	https://www.news2day.co.kr/	/article/[a-z0-9]{5,}		
 96	sateconomy.co.kr	https://sateconomy.co.kr/news/newsList.php	/news/view/\d+		page
-97	www.fieldnews.kr	https://www.fieldnews.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+97	www.fieldnews.kr	https://www.fieldnews.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 98	www.spotvnews.co.kr	https://www.spotvnews.co.kr/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
-99	www.jeollailbo.com	https://www.jeollailbo.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		extended
+99	www.jeollailbo.com	https://www.jeollailbo.com/news/articleList.html	/news/articleview\.html\?[^#]*idxno=\d+		
 100	www.etnews.com	https://www.etnews.com/news/section.html	/\d{12,}		
