@@ -1,0 +1,59 @@
+"""Isolated public-page fixtures and production collector handoff."""
+import unittest
+from unittest.mock import patch
+
+from requests import Request, RequestException, Response
+from qa.naver_web_shadow import PublicSession, verify
+from qa.test_naver_web import Q, QUERIES, CARD, DAY
+from naver_web.core import run_day, SearchError
+
+
+def response(url, body, status=200):
+    result = Response()
+    result.status_code = status
+    result.url = url
+    result._content = body.encode()
+    result.encoding = "utf-8"
+    return result
+
+
+class HandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.report, self.groups = run_day(lambda q, *args: [CARD] if q == Q else [],
+                                           DAY, QUERIES)
+
+    def test_real_parsers_and_fake_store(self):
+        def get(session, url, **_):
+            if "n.news.naver.com" in url:
+                html = """<span class="_ARTICLE_DATE_TIME" data-date-time="2026-12-26 10:20:00"></span>
+                <div class="media_end_head_journalist_name">홍길동 기자</div>
+                <div id="dic_area">취재를 종합하면 본지 취재결과 취재에 따르면 취재를 한 결과
+                본보 취재 결과 본지 확인결과 여섯 가지 표현을 모두 포함하는 기사입니다.</div>"""
+            else:
+                html = "<html><h1>원문</h1></html>"
+            r = response(url, html)
+            session.observe(r)
+            return r
+        with patch.object(PublicSession, "get", get), patch("qa.naver_web_shadow.time.sleep"):
+            result = verify(self.report, self.groups, DAY)
+        self.assertEqual(result["accepted"], 1)
+        self.assertEqual(result["clock_sources"], {"naver": 1})
+        self.assertEqual(result["reporters_found"], 1)
+        self.assertEqual(result["phrase_totals"], [1, 1, 1, 1, 1, 1])
+        self.assertEqual(result["by_source"], {"NAVER_FALLBACK": 1})
+
+    def test_access_restriction_stops_before_replay(self):
+        def get(session, url, **_):
+            session.observe(response("https://n.news.naver.com/", "", 429))
+        with patch.object(PublicSession, "get", get), patch("qa.naver_web_shadow.replay") as replay:
+            with self.assertRaisesRegex(SearchError, "access_restricted"):
+                verify(self.report, self.groups, DAY)
+            replay.assert_not_called()
+
+    def test_no_private_hosts_or_api(self):
+        with PublicSession() as session:
+            for url in ("http://127.0.0.1/", "http://169.254.169.254/",
+                        "https://naverapihub.apigw.ntruss.com/search/v1/news",
+                        "https://firestore.googleapis.com/"):
+                with self.assertRaises(RequestException):
+                    session.send(Request("GET", url).prepare())

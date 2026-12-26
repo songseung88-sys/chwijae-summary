@@ -137,3 +137,39 @@ class WebTests(TestCase):
         with patch("naver_web.browser.time.monotonic", side_effect=[0, 1, 3]):
             with self.assertRaisesRegex(SearchError, "pagination_incomplete"):
                 read_page(page, Q, "latest", DAY, timeout=2)
+
+
+class AdapterTests(TestCase):
+    def setUp(self):
+        self.report, self.groups = run_day(
+            lambda q, *a: [CARD] if q == Q else [], DAY, QUERIES)
+
+    def test_candidate_handoff_no_invented_api_timestamp(self):
+        from naver_web.adapter import prepare
+        for value in ("11시간 전", "2026-12-26", "", "수정 2026-12-26 05:20"):
+            candidates, pending = prepare(self.report, self.groups, DAY, lambda *_: (value, ""))
+            self.assertFalse(candidates)
+            self.assertEqual(pending, [(0, "unverified_time")])
+        rows, pending = prepare(self.report, self.groups, DAY,
+                                lambda *_: ("", "2026-12-25T15:31:00Z"))
+        self.assertEqual(rows[0]["api_pubdate"], "2026-12-26T00:31:00+09:00")
+        self.assertEqual(rows[0]["time_source"], "naver")
+        self.assertEqual(rows[0]["naver_url"], N)
+        self.assertFalse(pending)
+
+    def test_wrong_day_or_conflicting_metadata(self):
+        from naver_web.adapter import prepare
+        older = "2026-12-25T23:59:59+09:00"
+        for second, reason in (("", "outside_day"), ("2026-12-26 00:01", "date_conflict")):
+            rows, pending = prepare(self.report, self.groups, DAY, lambda *_: (older, second))
+            self.assertFalse(rows)
+            self.assertEqual(pending, [(0, reason)])
+
+    def test_incomplete_batch_cannot_even_start_lookup(self):
+        from naver_web.adapter import prepare
+        lookup = Mock()
+        for report in (dict(self.report, state="incomplete"), dict(self.report, completed=19),
+                       dict(self.report, unique=5), dict(self.report, day="2026-12-25")):
+            with self.assertRaisesRegex(SearchError, "incomplete_batch"):
+                prepare(report, self.groups, DAY, lookup)
+        lookup.assert_not_called()

@@ -28,6 +28,6 @@ jobs:
           python -m pip install --quiet --only-binary=:all: -r naver_web/requirements.txt
           python -m playwright install chromium --only-shell
       - name: Offline regressions
-        run: python -m unittest qa.test_naver_web qa.test_naver_web_dom qa.test_collector_run_reliability qa.test_canonical_article_dedup qa.test_target_phrase_expansion
-      - name: Read one day of public search results only
-        run: /usr/bin/time -v python -u -m naver_web --day 2026-12-23 --fingerprints
+        run: python -m unittest qa.test_naver_web qa.test_naver_web_dom qa.test_naver_web_shadow qa.test_collector_run_reliability qa.test_canonical_article_dedup qa.test_target_phrase_expansion
+      - name: Read public results and rehearse collector with memory-only data
+        run: /usr/bin/time -v python -u -m qa.naver_web_shadow --day 2026-12-26 --fingerprints

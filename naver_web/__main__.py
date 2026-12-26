@@ -6,10 +6,10 @@ import json
 import time
 
 from .browser import fetch_page
-from .core import run_day, yesterday
+from .core import SearchError, run_day, yesterday
 
 
-def main():
+def main(verify=None):
     from playwright.sync_api import sync_playwright
     from collector.main import TARGET_SEARCH_QUERIES
     parser = argparse.ArgumentParser()
@@ -24,6 +24,13 @@ def main():
             report, groups = run_day(partial(fetch_page, context), args.day, TARGET_SEARCH_QUERIES)
             context.close()
     report["wall_seconds"] = round(time.monotonic()-start, 2)
+    shadow = None
+    if verify and report["state"] == "complete":
+        try:
+            shadow = verify(report, groups, args.day)
+        except SearchError as exc:
+            shadow = dict(state="incomplete", error=str(exc))
+        print("SHADOW", json.dumps(shadow, ensure_ascii=False, separators=(",", ":")), flush=True)
     for order in ("latest", "union"):
         keys = report.pop(order + "_keys", [])
         if args.fingerprints:
@@ -32,7 +39,9 @@ def main():
     for row in report.pop("runs"):
         print("QUERY", json.dumps(row, ensure_ascii=False, separators=(",", ":")))
     print("SUMMARY", json.dumps(report, ensure_ascii=False, separators=(",", ":")), flush=True)
-    return 0 if report["state"] == "complete" else 1
+    if report["state"] != "complete":
+        return 1
+    return 2 if shadow and shadow["state"] != "complete" else 0
 
 
 if __name__ == "__main__":
