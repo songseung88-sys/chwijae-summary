@@ -17,10 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Install isolated test dependencies
@@ -28,6 +28,6 @@ jobs:
           python -m pip install --quiet --only-binary=:all: -r naver_web/requirements.txt
           python -m playwright install chromium --only-shell
       - name: Offline regressions
-        run: python -m unittest qa.test_naver_web qa.test_collector_run_reliability qa.test_canonical_article_dedup qa.test_target_phrase_expansion
+        run: python -m unittest qa.test_naver_web qa.test_naver_web_dom qa.test_collector_run_reliability qa.test_canonical_article_dedup qa.test_target_phrase_expansion
       - name: Read one day of public search results only
-        run: /usr/bin/time -v python -u -m naver_web --day 2026-12-26 --fingerprints
+        run: /usr/bin/time -v python -u -m naver_web --day 2026-12-23 --fingerprints
