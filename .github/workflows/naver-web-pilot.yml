@@ -1,0 +1,33 @@
+name: Isolated Naver News web pilot
+on:
+  push:
+    branches: ['feature/naver-web-bidirectional-20261227']
+    paths: ['.github/workflows/naver-web-pilot.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: naver-web-read-only-pilot
+  cancel-in-progress: false
+
+jobs:
+  search:
+    if: github.ref == 'refs/heads/feature/naver-web-bidirectional-20261227'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install isolated test dependencies
+        run: |
+          python -m pip install --quiet --only-binary=:all: -r naver_web/requirements.txt
+          python -m playwright install chromium --only-shell
+      - name: Offline regressions
+        run: python -m unittest qa.test_naver_web qa.test_collector_run_reliability qa.test_canonical_article_dedup qa.test_target_phrase_expansion
+      - name: Read one day of public search results only
+        run: /usr/bin/time -v python -u -m naver_web --day 2026-12-26 --fingerprints
