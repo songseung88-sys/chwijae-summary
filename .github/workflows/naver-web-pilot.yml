@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ (contains(github.event.head_commit.message, '[naver-web-live]') || contains(github.event.head_commit.message, '[naver-web-body]')) && 'naver-web-read-only-pilot' || 'naver-web-offline' }}
+  group: ${{ (contains(github.event.head_commit.message, '[naver-web-recheck]') || contains(github.event.head_commit.message, '[naver-web-live]') || contains(github.event.head_commit.message, '[naver-web-body]')) && 'naver-web-read-only-pilot' || 'naver-web-offline' }}
   cancel-in-progress: false
 
 jobs:
@@ -30,13 +30,15 @@ jobs:
       - name: Offline regressions
         run: python -m unittest qa.test_naver_web qa.test_naver_web_dom qa.test_naver_web_shadow qa.test_naver_web_rolling qa.test_collector_run_reliability qa.test_canonical_article_dedup qa.test_target_phrase_expansion qa.test_article_body_extraction qa.test_publisher_site_recovery
       - name: Run an explicitly requested read-only test on public pages
-        if: contains(github.event.head_commit.message, '[naver-web-live]') || contains(github.event.head_commit.message, '[naver-web-body]')
+        if: contains(github.event.head_commit.message, '[naver-web-recheck]') || contains(github.event.head_commit.message, '[naver-web-live]') || contains(github.event.head_commit.message, '[naver-web-body]')
         shell: python
         run: |
           from datetime import date
           import json, os, re, subprocess, sys
           with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
               message = json.load(f)["head_commit"]["message"].lower()
+          if "[naver-web-recheck]" in message:
+              raise SystemExit(subprocess.call([sys.executable, "-u", "-m", "qa.naver_web_recheck"]))
           module = "qa.naver_web_shadow" if "[naver-web-body]" in message else "naver_web"
           args = ["/usr/bin/time", "-v", sys.executable, "-u", "-m", module, "--fingerprints"]
           days = re.findall(r"\[naver-web-day=([^\]]*)\]", message)
