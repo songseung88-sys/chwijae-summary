@@ -177,22 +177,6 @@ class HandoffTests(unittest.TestCase):
         self.assertFalse(news1_dateline("본문 인용 " + line, url))
         self.assertFalse(news1_dateline("(서울=뉴스1) 공동 취재팀 기자 = 기사", url))
 
-    def test_portal_rendering_obeys_restrictions_and_article_identity(self):
-        url = "https://n.news.naver.com/article/123/00001"
-        for destination, code, blocked in (
-                ("https://nid.naver.com/login", 200, True), (url, 429, True),
-                (url.replace("00001", "00002"), 200, False)):
-            with self.subTest(code=code, destination=destination), PublicSession() as session:
-                session.browser = Mock()
-                page = session.browser.new_page.return_value
-                page.url = destination
-                page.goto.return_value.status = code
-                with self.assertRaises(RequestException):
-                    session.rendered_response(url, "n.news.naver.com")
-                self.assertEqual(session.blocked, blocked)
-                page.content.assert_not_called()
-                page.close.assert_called_once()
-
     def test_korean_clocks_require_original_input_and_valid_time(self):
         from naver_web.adapter import header_clock
         for raw, expected in (
@@ -248,8 +232,8 @@ class HandoffTests(unittest.TestCase):
             ("https://www.kyeonggi.com/1", '<div id="article_wrap"><div class="report_box"><div class="profile_tit"><div>홍길동 기자 foo@example.org</div></div></div></div>', "홍길동"),
             ("https://n.news.naver.com/article/123/00012", '<div class="media_end_head_info_journalist"><em class="media_end_head_journalist_name">홍길동 기자</em><em class="media_end_head_journalist_name">김한글 기자</em></div>', "홍길동, 김한글"),
             ("https://www.greened.kr/1", '<p class="auto-martop-20">홍길동 기자 test@example.org</p>', ""),
-            ("https://www.mdilbo.com/1", '<div class="article_head"><span class="info_view"><strong><a>홍길동 기자</a></strong></span></div>', "홍길동"),
-            ("https://dailymedi.com/1", '<div class="addr"><div>김한글 (test@dailymedi.com)</div></div>', "김한글"),
+            ("https://www.mdilbo.com/1", '<div class="article_head"><span class="info_view">홍길동 기자</span></div>', "홍길동"),
+            ("https://dailymedi.com/1", '<div id="reporterBox"><div class="report">김한글 기자 (<a>test@dailymedi.com</a>)<a>기자의 다른기사보기</a></div></div>', "김한글"),
             ("https://dailymedi.com/1", '<div class="addr"><div>편집국 test@dailymedi.com</div></div>', ""),
             ("https://dailymedi.com/1", '<p>홍길동 test@dailymedi.com</p>', ""),
         ):
@@ -317,6 +301,26 @@ class PublisherFallbackTests(unittest.TestCase):
         self.assertEqual(doc["reporters_resolved"], "홍길동")
         self.assertIn("네이버 전송본", doc["body_text_private"])
         self.assertEqual(result["body_sources"], {"naver": 1})
+        self.assertEqual(result["reporter_sources"], {"ORIGINAL": 1})
+        self.assertEqual(result["clock_sources"], {"naver": 1})
+
+    def test_source_for_clock_is_independent_and_conflicts_stay_pending(self):
+        nav = self.SIGNED + '<div id="dic_area">'+self.BODY+'</div>'
+        seen, result, doc = self.check(nav, self.original())
+        self.assertEqual(result["clock_sources"], {"original": 1})
+        self.assertEqual(doc["api_pubdate"], "2026-12-26T11:09:00+09:00")
+        self.assertEqual(doc["content_basis"], "NAVER")
+        _, result, doc = self.check(self.STAMP, self.original().replace("12-26", "12-25"))
+        self.assertIsNone(doc)
+        self.assertEqual(result["pending"], {"date_conflict": 1})
+
+    def test_origin_clock_and_byline_do_not_require_a_usable_publisher_body(self):
+        nav = '<div id="dic_area">'+self.BODY+'</div>'
+        _, result, doc = self.check(nav, self.original().replace(self.BODY, "짧은 요약"))
+        self.assertEqual(result["accepted"], 1)
+        self.assertEqual(doc["content_basis"], "NAVER")
+        self.assertEqual(doc["reporters_resolved"], "홍길동")
+        self.assertEqual(doc["api_pubdate"], "2026-12-26T11:09:00+09:00")
 
     def test_missing_link_and_unverified_bodies(self):
         seen, result, doc = self.check("", self.original(), dict(CARD, naver_url=""))

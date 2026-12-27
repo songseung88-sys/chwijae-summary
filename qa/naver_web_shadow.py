@@ -5,7 +5,7 @@ responses and an in-memory sink in this QA process only. Never log article conte
 """
 from collections import Counter
 from contextlib import ExitStack, redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta
 import io
 import ipaddress
 import hashlib
@@ -30,10 +30,8 @@ RENDER_HEADERS = {
     "kukinews.com": ".view-header .publishDate",
     "chosun.com": ".article-dateline .inputDate",
     "biz.chosun.com": ".article-dateline .inputDate",
-    "n.news.naver.com": ".media_end_head_journalist_name, .byline_s",
+    "dailymedi.com": "#reporterBox .report",
 }
-# These papers regularly returned an article without a byline in the static copy.
-RENDER_PORTAL_FOR = {"news1.kr", "nongmin.com"}
 # Restricted responses observed in the isolated GitHub runner. Do not retry
 # those publishers from the pilot. This list is not used by the production job.
 RUNNER_RESTRICTIONS = {"kukinews.com", "news1.kr", "businesspost.co.kr", "dealsite.co.kr"}
@@ -49,13 +47,15 @@ def news1_dateline(body, url):
     if host != "news1.kr":
         return ""
     # The portal can prepend image captions. Never search the rest of the body.
+    lead = re.sub(r"[\u200b\u2060\ufeff]", "", body or "")
     matches = re.findall(
-        r"^\s*\([^()\n]{1,24}\s*=\s*뉴스1\)\s*([가-힣]{2,4}(?:[ ,·]+[가-힣]{2,4}){0,4})\s+기자\s*=",
-        "\n".join((body or "")[:600].splitlines()[:3]), flags=re.MULTILINE,
+        r"^\s*\([^()\n]{1,24}\s*=\s*뉴스1\s*\)\s*"
+        r"([가-힣]{2,4}(?:[ ,·ㆍ]+[가-힣]{2,4}){0,4}?)\s+기자\s*=",
+        "\n".join(lead[:600].splitlines()[:3]), flags=re.MULTILINE,
     )
     if len(matches) != 1:
         return ""
-    names = re.split(r"[ ,·]+", matches[0])
+    names = re.split(r"[ ,·ㆍ]+", matches[0])
     if any(name in ("취재", "사진", "공동", "뉴스", "현장") or name.endswith("팀") for name in names):
         return ""
     return collector.normalize_reporter_text(", ".join(names), "뉴스1", host)
@@ -72,7 +72,6 @@ class PublicSession(requests.Session):
         self.stack = ExitStack()
         self.browser = None
         self.rendered = Counter()
-        self.render_portal = False
         self.restricted_hosts = set(RUNNER_RESTRICTIONS) if os.getenv("GITHUB_ACTIONS") == "true" else set()
         self.restricted_keys = set()
         self.restricted = False
@@ -95,26 +94,26 @@ class PublicSession(requests.Session):
             pw = self.stack.enter_context(sync_playwright())
             self.browser = self.stack.enter_context(pw.chromium.launch())
         page = self.browser.new_page(locale="ko-KR", timezone_id="Asia/Seoul")
-        portal = host == "n.news.naver.com"
+
         def stop():
             self.rendered["restricted"] += 1
-            if portal:
+            if (urlsplit(page.url).hostname or "").endswith(".naver.com"):
                 self.blocked = True
                 raise requests.RequestException("access restricted")
             self.publisher_restricted(host)
+
         try:
             response = page.goto(url, wait_until="domcontentloaded", timeout=20000)
             destination = (urlsplit(page.url).hostname or "").removeprefix("www.")
             if (response and response.status in (401, 403, 429)) or (
-                    portal and destination in {"nid.naver.com", "captcha.naver.com"}):
+                    destination in {"nid.naver.com", "captcha.naver.com"}):
                 stop()
-            if (not response or destination != host or (portal and naver_id(url) != naver_id(page.url))):
+            if not response or destination != host:
                 self.rendered["unexpected_page"] += 1
                 raise requests.RequestException("publisher redirect")
             if response.status == 200:
                 try:
-                    page.locator(RENDER_HEADERS[host]).first.wait_for(
-                        state="attached" if portal else "visible", timeout=2000 if portal else 5000)
+                    page.locator(RENDER_HEADERS[host]).first.wait_for(state="visible", timeout=5000)
                     self.rendered["header"] += 1
                 except TimeoutError:
                     self.rendered["no_header"] += 1
@@ -148,8 +147,7 @@ class PublicSession(requests.Session):
         answers = socket.getaddrinfo(host, u.port or 443, type=socket.SOCK_STREAM)
         if not answers or any(not ipaddress.ip_address(a[4][0]).is_global for a in answers):
             raise requests.RequestException("nonpublic destination")
-        if (publisher in RENDER_HEADERS and u.scheme == "https"
-                and (publisher != "n.news.naver.com" or (self.render_portal and naver_id(request.url)))):
+        if publisher in RENDER_HEADERS and u.scheme == "https":
             return self.rendered_response(request.url, publisher)
         return super().send(request, **kwargs)
 
@@ -185,6 +183,8 @@ class PublicSession(requests.Session):
             # The generic collector may discard short datelines or photo captions.
             article = soup.select_one("#dic_area")
             if article and not parsed.get("reporters"):
+                for child in article.select(".end_photo_org, .img_desc, figure, figcaption, .media_end_summary"):
+                    child.decompose()
                 parsed["signed_lead"] = article.get_text("\n", strip=True)[:750]
         shown = labeled_time(soup, response.url)
         if shown:
@@ -248,6 +248,8 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
     diagnostics = {}
     routes = {}
     resolved_links = {}
+    time_notes = Counter()
+    near_midnight = set()
     order = iter(indices)
     deferred = set()
     with PublicSession() as session, patch.object(collector, "session", session):
@@ -262,6 +264,8 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
             if session.restricted:
                 result["error"] = "PUBLISHER_RESTRICTED"
                 return result, None
+            if is_naver and session.responses and naver_id(session.responses[-1].url) != naver_id(url):
+                return dict(ok=False, error="ARTICLE_MISMATCH"), None
             return result, session.publication(result, is_naver)
 
         def source_state(data, stamp):
@@ -273,7 +277,6 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                 deferred.add(index)
                 diagnostics[index] = ["deferred", "deferred"]
                 return None, None
-            session.render_portal = (urlsplit(url).hostname or "").removeprefix("www.") in RENDER_PORTAL_FOR
             source, published, copy, sent = resolve_sources(url, nav, groups[index][0].publisher, day, parse)
             primary = publisher_link(url, copy) or url
             resolved_links[index] = original_key(primary)
@@ -289,6 +292,16 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                         break
             diagnostics[index] = [source_state(source, published), source_state(copy, sent)]
             routes[index] = selection(source, copy)
+            first, posted = timestamp(published), timestamp(sent)
+            midnight = datetime.combine(day, datetime.min.time(), KST)
+            if (not posted and first and midnight - timedelta(minutes=10) <= first < midnight):
+                near_midnight.add(index)
+            # A valid portal article was read in full. A byline-only lookup may show
+            # an earlier print edition. Keep the explicit NAVER posting clock.
+            if (copy.get("ok") and posted and posted.date() == day and first
+                    and first.date() < day and posted - first <= timedelta(days=1)):
+                time_notes["earlier_original"] += 1
+                published = None
             time.sleep(0.5)
             return published, sent
 
@@ -296,6 +309,8 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
     def hold(i, reason):
         if i in deferred:
             return "deferred"
+        if reason == "outside_day" and i in near_midnight:
+            return "midnight_boundary"
         if reason != "unverified_time":
             return reason
         original, naver = diagnostics[i]
@@ -327,6 +342,7 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                   pending_indices=[i for i, _ in pending],
                   pending_reasons=dict(pending),
                   render_counts=dict(session.rendered),
+                  time_notes=dict(time_notes),
                   body_paths=paths, body_sources=dict(Counter(paths.values())),
                   publisher_checks=dict(Counter(diagnostics[i][0][0] for i in routes)),
                   naver_checks=dict(Counter(diagnostics[i][1][0] for i in routes)),

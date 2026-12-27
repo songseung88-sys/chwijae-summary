@@ -14,7 +14,7 @@ VERSION = 1
 STATE = Path("outputs/naver-pilot/state.json")
 KEY = re.compile(r"[un]:[a-f0-9]{32}")
 REASONS = {"publisher_restricted", "date_conflict", "unverified_time", "outside_day",
-           "rejected", "verified", "deferred", "body_unavailable"}
+           "rejected", "verified", "deferred", "body_unavailable", "midnight_boundary"}
 BODY_PATHS = {"naver", "publisher_fallback", "publisher_only", "prior_unknown"}
 
 
@@ -99,7 +99,7 @@ def merge(entry, report, groups, day, now, verify, restricted, deadline):
         if not row["attempts"]:
             selected.append(j)
         elif row["attempts"] < 2 and (new_copy or retry_legacy or
-                (close and row["status"] not in ("publisher_restricted", "outside_day"))):
+                (close and row["status"] not in ("publisher_restricted", "outside_day", "midnight_boundary"))):
             retry.append(j)
     selected.extend(retry)
     if selected:
@@ -110,7 +110,7 @@ def merge(entry, report, groups, day, now, verify, restricted, deadline):
         confirmed = set(selected) - set(pending) - rejected
         paths = result.get("body_paths", {})
         checks = {k: result[k] for k in ("publisher_checks", "naver_checks", "fallback_reasons",
-                                          "clock_sources", "reporter_sources") if k in result}
+                                          "clock_sources", "reporter_sources", "time_notes") if k in result}
         if (not set(pending).issubset(selected) or not rejected.issubset(selected)
                 or set(pending) & rejected or not missing.issubset(confirmed)
                 or len(confirmed) != result["accepted"]

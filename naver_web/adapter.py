@@ -105,9 +105,13 @@ def header_reporters(soup, url):
     elif host == "greened.kr":
         selector = "#article-view-content-div > p.auto-martop-20"
     elif host == "mdilbo.com":
-        selector = ".article_head .info_view strong a"
+        selector = ".article_head .info_view"
+    elif host == "worklaw.co.kr":
+        selector = ".view_info_wrap .view_in_name"
+    elif host == "nongmin.com":
+        selector = ".news_hawk .teb_btn #writeName"
     elif host == "dailymedi.com":
-        selector = ".addr > div"
+        selector = "#reporterBox .report"
     else:
         return ""
     names = []
@@ -118,7 +122,8 @@ def header_reporters(soup, url):
             raw = re.sub(r"\s*\([가-힣]{1,10}부\)\s*", " ", raw)
         match = re.fullmatch(r"([가-힣]{2,4})\s*기자(?:\s+[\w.+-]+@[\w.-]+)?", raw.strip())
         if host == "dailymedi.com" and not match:
-            match = re.fullmatch(r"([가-힣]{2,4})\s*(?:기자)?\s*[(<\[]?\s*[\w.+-]+@dailymedi\.com\s*[)>\]]?", raw.strip(), re.I)
+            match = re.fullmatch(r"([가-힣]{2,4})\s*기자\s*\(\s*[\w.+-]+@dailymedi\.com\s*\)"
+                                 r"(?:\s*기자의\s*다른\s*기사\s*보기)?", raw.strip(), re.I)
         if (match and not match[1].endswith("팀")
                 and match[1] not in ("취재", "사진", "기자", "공동", "관리자", "편집부", "편집국", "광고", "제보", "문의")):
             names.append(match[1])

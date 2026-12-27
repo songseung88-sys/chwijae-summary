@@ -59,6 +59,8 @@ def clues(response):
                                "time", "dd", "dt", "li", "b", "td"]):
         if node.find_parent(["script", "template", "noscript", "footer", "aside", "nav"]):
             continue
+        if node.find_parent(id="gnb_lst"):
+            continue
         text = " ".join(node.stripped_strings)
         if not text or len(text) > 120:
             continue
@@ -99,6 +101,15 @@ def recheck(day):
             source = "naver" if naver else "original"
             trace = {"source": source, "time": bool(stamp), "reporter": bool(parsed.get("reporters")),
                      "body": bool(parsed.get("phrase_count"))}
+            if naver and not parsed.get("reporters"):
+                lead = parsed.get("signed_lead", "")
+                trace["signature"] = dict(
+                    dateline=bool(re.search(r"뉴스1\s*\)", lead)),
+                    byline=bool(re.search(r"[가-힣]{2,4}\s*기자", lead)),
+                    before_equals=bool(re.search(r"기자\s*=", lead)),
+                    header="media_end_head_journalist_name" in resp.text,
+                    email=bool(re.search(r"@news1\.kr", resp.text)),
+                    position=next((i for i, s in enumerate(lead.splitlines()) if "뉴스1" in s), None))
             if not stamp or not parsed.get("reporters") or "newstomato.com" in (urlsplit(resp.url).hostname or ""):
                 trace["clues"] = clues(resp)
             details.append(trace)

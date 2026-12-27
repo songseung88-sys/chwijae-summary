@@ -44,7 +44,7 @@ def status(parsed):
         return "TIMEOUT" if "Timeout" in err else "REQUEST_ERROR"
     if err.startswith("HTTP_") and err[5:].isdecimal() and len(err) == 8:
         return err
-    if err in {"PUBLISHER_RESTRICTED", "BODY_NOT_FOUND", "PHRASE_NOT_FOUND", "BODY_TOO_SHORT",
+    if err in {"PUBLISHER_RESTRICTED", "BODY_NOT_FOUND", "PHRASE_NOT_FOUND", "BODY_TOO_SHORT", "ARTICLE_MISMATCH",
                "TARGET_PHRASE_NOT_CONFIRMED", "SCRIPT_OR_STRUCTURED_DATA", "LONG_UNSTRUCTURED_TEXT",
                "SERIALIZED_METADATA", "NOT_NEEDED", "NO_LINK", "SHEETS_LENGTH_LIMIT"}:
         return err
