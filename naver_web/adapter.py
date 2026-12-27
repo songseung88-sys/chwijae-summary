@@ -4,7 +4,8 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 import re
 
-from .core import KST, SearchError, naver_id, original_key, signature
+from .core import (KST, SearchError, fingerprints, matched_indices, naver_id,
+                   original_key, signature)
 
 
 def timestamp(value):
@@ -26,15 +27,15 @@ def labeled_time(soup, url):
     """Use the article's displayed clock, excluding edits, comments and related news."""
     host = urlsplit(url).hostname
     if host in {"www.kukinews.com", "kukinews.com"}:
-        selector = ".view-header .publishDate span"
-        pattern = r"승인\s*(\d{4}-\d\d-\d\d)\s+(\d\d:\d\d(?::\d\d)?)"
+        selector = ".view-header .publishDate span, .view-header .publishDate"
+        pattern = r"승인\s*[:：]?\s*(\d{4}-\d\d-\d\d)\s+(\d\d:\d\d(?::\d\d)?)(?=\s|$)"
     elif host in {"www.chosun.com", "chosun.com"}:
         selector = ".article-dateline .inputDate"
-        pattern = r"(?:입력\s*)?(\d{4}\.\d\d\.\d\d)\.?\s+(\d\d:\d\d)"
+        pattern = r"(?:입력\s*)?(\d{4}\.\d\d\.\d\d)\.?\s+(\d\d:\d\d(?::\d\d)?)(?=\s|$)"
     else:
         return None
     for tag in soup.select(selector):
-        match = re.fullmatch(pattern, tag.get_text(" ", strip=True))
+        match = re.match(pattern, tag.get_text(" ", strip=True))
         if match:
             day, clock = match.groups()
             value = day.replace(".", "-") + " " + clock
@@ -53,7 +54,29 @@ def links(group):
     return original, naver
 
 
-def prepare(report, groups, day, resolve_times):
+def reuse_approved(report, day, approved):
+    """Match previously accepted rows before changing any ID, URL, time or byline.
+
+    Caller supplies the complete same-day accepted snapshot including document IDs.
+    This read-only plan cannot modify accepted records, even if a publisher edits a story.
+    """
+    if (report.get("state") != "complete" or report.get("day") != str(day)
+            or report.get("completed") != 20 or len(report.get("union_keys", [])) != report.get("unique")):
+        raise SearchError("incomplete_batch")
+    keys, ids = [], []
+    for row in approved:
+        dt = timestamp(row.get("api_pubdate"))
+        if row.get("status") != "accepted" or not dt or dt.date() != day or not row.get("id"):
+            raise SearchError("bad_approved_snapshot")
+        ids.append(row["id"])
+        keys.append(fingerprints(row.get("original_url"), row.get("naver_url")))
+    if len(set(ids)) != len(ids):
+        raise SearchError("duplicate_document_id")
+    matches = matched_indices(keys, report["union_keys"])
+    return {i: ids[j] for i, j in matches.items()}
+
+
+def prepare(report, groups, day, resolve_times, *, approved=()):
     """resolve_times(original, naver) provides *publication* timestamps, never update times.
 
     No read or write is performed for an incomplete batch. Review exceptions separately
@@ -63,8 +86,11 @@ def prepare(report, groups, day, resolve_times):
             or report.get("completed") != 20 or len(groups) != report.get("unique")
             or report.get("union_keys") != signature(groups)):
         raise SearchError("incomplete_batch")
+    existing = reuse_approved(report, day, approved)
     candidates, pending = [], []
     for index, group in enumerate(groups):
+        if index in existing:
+            continue  # Never create a second document or overwrite a prior approval.
         original, naver = links(group)
         published, syndicated = map(timestamp, resolve_times(original, naver))
         instant = syndicated or published

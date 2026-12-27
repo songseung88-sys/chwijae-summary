@@ -131,24 +131,33 @@ def signature(groups):
             for group in groups]
 
 
-def compare(approved, web):
-    """Both inputs are lists of article fingerprint lists, scoped to one day."""
+def matched_indices(approved, web):
+    """Return a one-to-one map of web index to existing index or fail on ambiguity."""
     n = len(approved)
-    both = []
-    groups = components(approved + web)
+    both = {}
+    keys = approved + web
+    groups = components(keys)
     for group in groups:
         if sum(i < n for i in group) > 1 or sum(i >= n for i in group) > 1:
             raise ValueError("ambiguous or non-unique reference/observations")
-        if len({k for i in group for k in (approved + web)[i] if k.startswith("n:")}) > 1:
+        if len({k for i in group for k in keys[i] if k.startswith("n:")}) > 1:
             raise ValueError("conflicting Naver IDs")
         if len(group) == 2:
-            both.append(group)
+            both[group[1]-n] = group[0]
+    return both
+
+
+def compare(approved, web):
+    """Both inputs are lists of article fingerprint lists, scoped to one day."""
+    n = len(approved)
+    both = matched_indices(approved, web)
     common = len(both)
+    found = set(both.values())
     return dict(approved=n, web=len(web), common=common,
                 approved_only=n-common, web_only=len(web)-common,
                 recovery_pct=round(100 * common / n, 2) if n else None,
-                missing_indices=[g[0] for g in groups if len(g) == 1 and g[0] < n],
-                extra_indices=[g[0]-n for g in groups if len(g) == 1 and g[0] >= n])
+                missing_indices=[i for i in range(n) if i not in found],
+                extra_indices=[i for i in range(len(web)) if i not in both])
 
 
 def run_day(fetch, day, queries):

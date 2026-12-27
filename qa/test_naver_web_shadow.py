@@ -1,9 +1,9 @@
 """Isolated public-page fixtures and production collector handoff."""
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from requests import Request, RequestException, Response
-from qa.naver_web_shadow import PublicSession, verify
+from qa.naver_web_shadow import PublicSession, news1_dateline, verify
 from qa.test_naver_web import Q, QUERIES, CARD, DAY
 from naver_web.core import run_day, SearchError
 
@@ -75,3 +75,30 @@ class HandoffTests(unittest.TestCase):
             with PublicSession() as session:
                 session.observe(response("https://other.example.org/", html))
                 self.assertIsNone(session.publication({}))
+
+    def test_rendered_publisher_header_read_once(self):
+        url = "https://www.kukinews.com/article/view/kuk000"
+        with PublicSession() as session:
+            session.browser = Mock()
+            page = session.browser.new_page.return_value
+            page.url = url
+            page.goto.return_value.status = 200
+            page.locator.return_value.first.is_visible.return_value = False
+            page.content.return_value = """<div class="view-header">
+            <div class="publishDate">승인 <span>2026-12-26 20:45:24</span> 수정 2026-12-27 00:12</div></div>"""
+            session.rendered_response(url, "kukinews.com")
+            self.assertEqual(session.publication({}), "2026-12-26 20:45:24")
+            page.goto.assert_called_once()
+            page.close.assert_called_once()
+            page.goto.return_value.status = 403
+            with self.assertRaises(RequestException):
+                session.rendered_response(url, "kukinews.com")
+            page.content.assert_called_once()
+
+    def test_dateline_not_body_mentions(self):
+        url = "https://www.news1.kr/news/123"
+        line = "(서울=뉴스1) 홍길동 김한글 기자 = 기사 본문"
+        self.assertEqual(news1_dateline(line, url), "홍길동, 김한글")
+        self.assertFalse(news1_dateline(line, "https://www.example.org"))
+        self.assertFalse(news1_dateline("본문 인용 " + line, url))
+        self.assertFalse(news1_dateline("(서울=뉴스1) 공동 취재팀 기자 = 기사", url))

@@ -4,10 +4,11 @@ Use the exact collector functions. Substitute the candidate source, cached parse
 responses and an in-memory sink in this QA process only. Never log article content.
 """
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from datetime import datetime
 import io
 import ipaddress
+import re
 import socket
 import time
 from unittest.mock import patch
@@ -22,6 +23,29 @@ from naver_web.core import KST, SearchError, original_key
 from qa.test_collector_run_reliability import FakeDB
 
 
+RENDER_HEADERS = {
+    "kukinews.com": ".view-header .publishDate",
+    "chosun.com": ".article-dateline .inputDate",
+}
+
+
+def news1_dateline(body, url):
+    """Only accept a signed News1 dateline at the beginning of the article."""
+    host = (urlsplit(url).hostname or "").removeprefix("www.")
+    if host != "news1.kr":
+        return ""
+    match = re.match(
+        r"^\s*\([^()\n]{1,24}=뉴스1\)\s*([가-힣]{2,4}(?:[ ,·]+[가-힣]{2,4}){0,4})\s+기자\s*=",
+        body or "",
+    )
+    if not match:
+        return ""
+    names = re.split(r"[ ,·]+", match.group(1))
+    if any(name in ("취재", "사진", "공동", "뉴스", "현장") or name.endswith("팀") for name in names):
+        return ""
+    return collector.normalize_reporter_text(", ".join(names), "뉴스1", host)
+
+
 class PublicSession(requests.Session):
     """Restrict parser requests, including redirects, to the public web."""
     def __init__(self):
@@ -30,7 +54,51 @@ class PublicSession(requests.Session):
         self.trust_env = False
         self.responses = []
         self.blocked = False
+        self.stack = ExitStack()
+        self.browser = None
+        self.rendered = Counter()
         self.hooks["response"].append(self.observe)
+
+    def close(self):
+        self.stack.close()
+        super().close()
+
+    def rendered_response(self, url, host):
+        """Read a JS publisher header and article together in one ordinary page view."""
+        from playwright.sync_api import Error, TimeoutError, sync_playwright
+        if not self.browser:
+            pw = self.stack.enter_context(sync_playwright())
+            self.browser = self.stack.enter_context(pw.chromium.launch())
+        page = self.browser.new_page(locale="ko-KR", timezone_id="Asia/Seoul")
+        try:
+            response = page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            if not response or (urlsplit(page.url).hostname or "").removeprefix("www.") != host:
+                self.rendered["unexpected_page"] += 1
+                raise requests.RequestException("publisher redirect")
+            if response.status in (401, 403, 429):
+                self.rendered["restricted"] += 1
+                raise requests.RequestException("publisher access restricted")
+            if response.status == 200:
+                try:
+                    page.locator(RENDER_HEADERS[host]).first.wait_for(state="visible", timeout=5000)
+                    self.rendered["header"] += 1
+                except TimeoutError:
+                    self.rendered["no_header"] += 1
+                if page.locator('iframe[src*="captcha"], input[name=captcha]').first.is_visible():
+                    self.rendered["restricted"] += 1
+                    raise requests.RequestException("publisher access restricted")
+            result = requests.Response()
+            result.status_code = response.status
+            result.url = page.url
+            result.encoding = "utf-8"
+            result._content = page.content().encode("utf-8")
+            self.observe(result)
+            return result
+        except Error as exc:
+            self.rendered["load_failure"] += 1
+            raise requests.RequestException("publisher page load failed") from exc
+        finally:
+            page.close()
 
     def send(self, request, **kwargs):
         u = urlsplit(request.url)
@@ -44,6 +112,9 @@ class PublicSession(requests.Session):
         answers = socket.getaddrinfo(host, u.port or 443, type=socket.SOCK_STREAM)
         if not answers or any(not ipaddress.ip_address(a[4][0]).is_global for a in answers):
             raise requests.RequestException("nonpublic destination")
+        publisher = host.removeprefix("www.")
+        if publisher in RENDER_HEADERS and u.scheme == "https":
+            return self.rendered_response(request.url, publisher)
         return super().send(request, **kwargs)
 
     def observe(self, response, **_):
@@ -62,8 +133,7 @@ class PublicSession(requests.Session):
             return metadata
         response = self.responses[-1]
         if (not naver and timestamp(metadata)
-                and urlsplit(response.url).hostname not in ("www.chosun.com", "chosun.com",
-                                                             "www.kukinews.com", "kukinews.com")):
+                and (urlsplit(response.url).hostname or "").removeprefix("www.") not in RENDER_HEADERS):
             return metadata
         soup = BeautifulSoup(response.text, "html.parser")
         shown = labeled_time(soup, response.url)
@@ -120,6 +190,7 @@ def replay(candidates, day, originals, copies):
 def verify(report, groups, day):
     started = time.monotonic()
     originals, copies = {}, {}
+    diagnostics = []
     with PublicSession() as session, patch.object(collector, "session", session):
         def parse(fn, url, is_naver=False):
             session.responses.clear()
@@ -128,6 +199,14 @@ def verify(report, groups, day):
                 raise SearchError("access_restricted")
             return result, session.publication(result, is_naver)
 
+        def source_state(data, stamp):
+            if not data:
+                return "absent"
+            err = data.get("error", "")
+            kind = err if re.fullmatch(r"HTTP_\d{3}|PHRASE_NOT_FOUND|BODY_NOT_FOUND", err) else (
+                "read_error" if err else "ok")
+            return [kind, bool(timestamp(stamp)), bool(data.get("reporters"))]
+
         def resolve(url, nav):
             source, published = parse(collector.parse_original, url)
             originals[original_key(url)] = source
@@ -135,14 +214,26 @@ def verify(report, groups, day):
             if nav:
                 copy, sent = parse(collector.parse_naver, nav, True)
                 copies[nav] = copy
+            else:
+                copy = {}
+            if not source.get("reporters") and not copy.get("reporters"):
+                for data in (source, copy):
+                    author = news1_dateline(data.get("body"), url)
+                    if author:
+                        data["reporters"] = author
+                        break
+            diagnostics.append([source_state(source, published), source_state(copy, sent)])
             time.sleep(0.5)
             return published, sent
 
         candidates, pending = prepare(report, groups, day, resolve)
     result = replay(candidates, day, originals, copies)
+    flagged = sorted({i for i, _ in pending} | set(result["missing_reporter_indices"]))
     result.update(state="needs_review" if pending or result["rejected"] else "complete",
                   pending=dict(Counter(reason for _, reason in pending)),
                   pending_indices=[i for i, _ in pending],
+                  render_counts=dict(session.rendered),
+                  diagnostics={i: diagnostics[i] for i in flagged},
                   clock_sources=dict(Counter(c["time_source"] for c in candidates)),
                   seconds=round(time.monotonic()-started, 2))
     return result

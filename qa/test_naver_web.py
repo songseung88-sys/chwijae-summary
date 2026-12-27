@@ -195,3 +195,20 @@ class PrivateComparisonTests(TestCase):
             audit(log, StringIO(csv.replace("07:20:00+09:00", "23:20:00+00:00")), 1)
         with self.assertRaises(ValueError):
             audit(log[:-1], StringIO(csv), 1)
+
+
+class RepeatRunTests(TestCase):
+    def test_previously_approved_tracking_alias_is_not_reprocessed(self):
+        from naver_web.adapter import prepare, reuse_approved
+        report, groups = run_day(lambda q, *a: [CARD] if q == Q else [], DAY, QUERIES)
+        old = dict(id="pre-migration", status="accepted", api_pubdate="2026-12-26T09:15:00+09:00",
+                   original_url=U+"&mtm_campaign=naver", naver_url="")
+        for row in (old, dict(old, original_url=U+"other", naver_url=N)):
+            self.assertEqual(reuse_approved(report, DAY, [row]), {0: "pre-migration"})
+            lookup = Mock()
+            self.assertEqual(prepare(report, groups, DAY, lookup, approved=[row]), ([], []))
+            lookup.assert_not_called()
+        with self.assertRaises(ValueError):
+            reuse_approved(report, DAY, [old, dict(old, id="duplicate")])
+        with self.assertRaises(SearchError):
+            reuse_approved(report, DAY, [dict(old, status="rejected")])
