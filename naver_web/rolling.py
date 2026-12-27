@@ -110,7 +110,8 @@ def merge(entry, report, groups, day, now, verify, restricted, deadline):
         confirmed = set(selected) - set(pending) - rejected
         paths = result.get("body_paths", {})
         checks = {k: result[k] for k in ("publisher_checks", "naver_checks", "fallback_reasons",
-                                          "clock_sources", "reporter_sources", "time_notes") if k in result}
+                                          "clock_sources", "reporter_sources", "time_notes",
+                                          "transport_retries", "recovered_after_retry") if k in result}
         if (not set(pending).issubset(selected) or not rejected.issubset(selected)
                 or set(pending) & rejected or not missing.issubset(confirmed)
                 or len(confirmed) != result["accepted"]

@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from requests import Request, RequestException, Response
+from requests.exceptions import ConnectionError, ReadTimeout, SSLError
 from classifier import main as classifier
 from qa.naver_web_shadow import PublicSession, verify
 from naver_web.content import news1_dateline
@@ -315,6 +316,8 @@ class PublisherFallbackTests(unittest.TestCase):
             seen.append(url)
             naver = "news.naver.com" in url
             body = nav_html if naver else orig_html
+            if isinstance(body, list):
+                body = body.pop(0)
             if isinstance(body, Exception):
                 raise body
             r = response(url, body or "")
@@ -438,6 +441,28 @@ class PublisherFallbackTests(unittest.TestCase):
             self.assertEqual(result["pending"], {"body_unavailable": 1})
             self.assertEqual(result["rejected"], 0)
             self.assertIsNone(doc)
+
+    def test_transient_retry_only_when_the_alternate_did_not_resolve_the_article(self):
+        seen, result, doc = self.check(ReadTimeout(), self.original())
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(result["transport_retries"], {})
+        self.assertEqual(result["fallback_reasons"], {"TIMEOUT": 1})
+        seen, result, doc = self.check("", [ConnectionError(), self.original()], dict(CARD, naver_url=""))
+        self.assertEqual(seen, [CARD["original_url"]] * 2)
+        self.assertEqual(result["recovered_after_retry"], 1)
+        self.assertEqual(result["transport_retries"], {"publisher_CONNECTION_ERROR": 1})
+        nav = self.STAMP + self.SIGNED + '<div id="dic_area">'+self.BODY+'</div>'
+        seen, result, doc = self.check([ReadTimeout(), nav], RequestException("restricted"))
+        self.assertEqual(seen, [CARD["naver_url"], CARD["original_url"], CARD["naver_url"]])
+        self.assertEqual(result["body_sources"], {"naver": 1})
+        self.assertEqual(result["recovered_after_retry"], 1)
+
+    def test_transport_retry_does_not_repeat_a_tls_or_policy_failure(self):
+        for error, count in ((SSLError(), 1), (RequestException("restricted"), 1), (ReadTimeout(), 2)):
+            seen, result, doc = self.check("", error, dict(CARD, naver_url=""))
+            self.assertEqual(seen, [CARD["original_url"]] * count)
+            self.assertEqual(result["recovered_after_retry"], 0)
+            self.assertEqual(result["pending"], {"body_unavailable": 1})
 
     def test_portal_only_card_honors_explicit_publisher_link_without_repeating_portal(self):
         link = '<a class="media_end_head_origin_link" href="https://example.org/story">기사원문</a>'

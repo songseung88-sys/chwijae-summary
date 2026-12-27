@@ -122,6 +122,7 @@ def recheck(day):
                               reporter=result["reporters_found"], pending=result["pending"],
                               source=result["body_sources"], checks=details,
                               pub=result["publisher_checks"], nav=result["naver_checks"],
+                              retry=result["transport_retries"], recovered=result["recovered_after_retry"],
                               render=result["render_counts"]))
     emit("RECHECK", dict(day=str(day), recovered=len(indices), planned=len(cases),
                          missing=sorted(set(cases)-set(indices.values()))))

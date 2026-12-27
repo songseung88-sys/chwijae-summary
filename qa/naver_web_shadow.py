@@ -290,6 +290,8 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
     routes = {}
     resolved_links = {}
     time_notes = Counter()
+    transport_retries = Counter()
+    retried = set()
     near_midnight = set()
     order = iter(indices)
     deferred = set()
@@ -318,7 +320,34 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                 deferred.add(index)
                 diagnostics[index] = ["deferred", "deferred"]
                 return None, None
-            source, published, copy, sent = resolve_sources(url, nav, groups[index][0].publisher, day, parse)
+            reads = {}
+
+            def read(fn, link, is_naver=False):
+                if link not in reads:
+                    reads[link] = parse(fn, link, is_naver)
+                data, stamp = reads[link]
+                return dict(data), stamp
+
+            args = (url, nav, groups[index][0].publisher, day, read)
+            source, published, copy, sent = resolve_sources(*args)
+            stamp = timestamp(sent) or timestamp(published)
+            # First try the other source. Retry at most one transient transport
+            # failure per article, never an HTTP refusal or a TLS/parse failure.
+            if ((not source.get("ok") and not copy.get("ok")) or not stamp or stamp.date() != day):
+                for kind, link in (("publisher", publisher_link(url, copy)), ("naver", nav)):
+                    if link not in reads:
+                        continue
+                    reason = status(reads[link][0])
+                    if reason not in ("TIMEOUT", "CONNECTION_ERROR"):
+                        continue
+                    if len(retried) >= 5 or (deadline is not None and time.monotonic() + 25 >= deadline):
+                        break
+                    time.sleep(1.5)
+                    retried.add(index)
+                    transport_retries[kind + "_" + reason] += 1
+                    del reads[link]
+                    source, published, copy, sent = resolve_sources(*args)
+                    break
             primary = publisher_link(url, copy) or url
             resolved_links[index] = original_key(primary)
             originals[resolved_links[index]] = source
@@ -376,6 +405,7 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                   pending_reasons=dict(pending),
                   render_counts=dict(session.rendered),
                   time_notes=dict(time_notes),
+                  transport_retries=dict(transport_retries), recovered_after_retry=len(accepted & retried),
                   body_paths=paths, body_sources=dict(Counter(paths.values())),
                   publisher_checks=dict(Counter(diagnostics[i][0][0] for i in routes)),
                   naver_checks=dict(Counter(diagnostics[i][1][0] for i in routes)),

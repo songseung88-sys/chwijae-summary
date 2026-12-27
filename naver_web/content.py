@@ -72,7 +72,14 @@ def status(parsed):
     if not err and parsed.get("ok"):
         return "OK"
     if err.startswith("REQUEST_ERROR:"):
-        return "TIMEOUT" if "Timeout" in err else "REQUEST_ERROR"
+        kind = err.split(":", 1)[1]
+        if kind in ("ConnectTimeout", "ReadTimeout", "Timeout"):
+            return "TIMEOUT"
+        if kind in ("ConnectionError", "ChunkedEncodingError"):
+            return "CONNECTION_ERROR"
+        if kind in ("SSLError", "TooManyRedirects"):
+            return "TLS_ERROR" if kind == "SSLError" else "REDIRECT_ERROR"
+        return "REQUEST_ERROR"
     if err.startswith("HTTP_") and err[5:].isdecimal() and len(err) == 8:
         return err
     if err in {"PUBLISHER_RESTRICTED", "BODY_NOT_FOUND", "PHRASE_NOT_FOUND", "BODY_TOO_SHORT", "ARTICLE_MISMATCH",
