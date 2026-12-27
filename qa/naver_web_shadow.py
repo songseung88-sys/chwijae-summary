@@ -181,7 +181,7 @@ class PublicSession(requests.Session):
             if origin:
                 parsed["linked_original"] = urljoin(response.url, origin["href"])
             # The generic collector may discard short datelines or photo captions.
-            article = soup.select_one("#dic_area")
+            article = soup.select_one("#dic_area") or soup.select_one("#newsct_article")
             if article and not parsed.get("reporters"):
                 for child in article.select(".end_photo_org, .img_desc, figure, figcaption, .media_end_summary"):
                     child.decompose()
@@ -285,8 +285,7 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                 copies[nav] = copy
             if not source.get("reporters") and not copy.get("reporters"):
                 for data in (source, copy):
-                    author = (news1_dateline(data.get("signed_lead"), primary)
-                              or news1_dateline(data.get("body"), primary))
+                    author = news1_dateline(data.get("signed_lead", data.get("body")), primary)
                     if author:
                         data["reporters"] = author
                         break

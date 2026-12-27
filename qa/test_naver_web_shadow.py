@@ -177,6 +177,19 @@ class HandoffTests(unittest.TestCase):
         self.assertFalse(news1_dateline("본문 인용 " + line, url))
         self.assertFalse(news1_dateline("(서울=뉴스1) 공동 취재팀 기자 = 기사", url))
 
+    def test_exclude_captions_before_reading_a_signed_lead(self):
+        html = ('<div id="dic_area"><span class="end_photo_org"><em class="img_desc">'
+                '(서울=뉴스1) 김사진 기자 = 사진 설명</em></span>'
+                '<figure><figcaption>사진 설명</figcaption></figure>'
+                '\ufeff(서울=뉴스1) 홍길동 김한글 기자 = 본문입니다.</div>')
+        with PublicSession() as session:
+            session.observe(response("https://n.news.naver.com/article/421/123", html))
+            parsed = {}
+            session.publication(parsed, naver=True)
+            self.assertNotIn("김사진", parsed["signed_lead"])
+            self.assertEqual(news1_dateline(parsed["signed_lead"], "https://news1.kr/local/1"),
+                             "홍길동, 김한글")
+
     def test_korean_clocks_require_original_input_and_valid_time(self):
         from naver_web.adapter import header_clock
         for raw, expected in (
@@ -233,6 +246,8 @@ class HandoffTests(unittest.TestCase):
             ("https://n.news.naver.com/article/123/00012", '<div class="media_end_head_info_journalist"><em class="media_end_head_journalist_name">홍길동 기자</em><em class="media_end_head_journalist_name">김한글 기자</em></div>', "홍길동, 김한글"),
             ("https://www.greened.kr/1", '<p class="auto-martop-20">홍길동 기자 test@example.org</p>', ""),
             ("https://www.mdilbo.com/1", '<div class="article_head"><span class="info_view">홍길동 기자</span></div>', "홍길동"),
+            ("https://worklaw.co.kr/1", '<div class="view_info_wrap"><div class="view_in_name">이지면 기자</div></div>', "이지면"),
+            ("https://www.nongmin.com/1", '<div class="news_hawk"><ul class="teb_btn"><li id="writeName">김한글 기자</li></ul></div>', "김한글"),
             ("https://dailymedi.com/1", '<div id="reporterBox"><div class="report">김한글 기자 (<a>test@dailymedi.com</a>)<a>기자의 다른기사보기</a></div></div>', "김한글"),
             ("https://dailymedi.com/1", '<div class="addr"><div>편집국 test@dailymedi.com</div></div>', ""),
             ("https://dailymedi.com/1", '<p>홍길동 test@dailymedi.com</p>', ""),
@@ -321,6 +336,39 @@ class PublisherFallbackTests(unittest.TestCase):
         self.assertEqual(doc["content_basis"], "NAVER")
         self.assertEqual(doc["reporters_resolved"], "홍길동")
         self.assertEqual(doc["api_pubdate"], "2026-12-26T11:09:00+09:00")
+
+    def test_same_article_posted_after_earlier_publisher_edition(self):
+        nav = self.STAMP + '<div id="dic_area">'+self.BODY+'</div>'
+        orig = self.original().replace("26T11:09", "25T16:24")
+        _, result, doc = self.check(nav, orig)
+        self.assertEqual(doc["api_pubdate"], "2026-12-26T11:10:00+09:00")
+        self.assertEqual(doc["reporters_resolved"], "홍길동")
+        self.assertEqual(result["time_notes"], {"earlier_original": 1})
+        _, result, doc = self.check(nav, orig.replace("25T16:24", "24T16:24"))
+        self.assertEqual(result["pending"], {"date_conflict": 1})
+        self.assertIsNone(doc)
+
+    def test_midnight_never_invents_a_clock_or_moves_an_article(self):
+        orig = self.original().replace("26T11:09:00", "25T23:58:12")
+        _, result, doc = self.check("", orig, dict(CARD, naver_url=""))
+        self.assertIsNone(doc)
+        self.assertEqual(result["pending"], {"midnight_boundary": 1})
+
+    def test_different_portal_article_redirect_does_not_supply_body_or_time(self):
+        def get(session, url, **_):
+            if "news.naver.com" in url:
+                r = response("https://n.news.naver.com/article/999/99991",
+                             self.STAMP + self.SIGNED + '<div id="dic_area">'+self.BODY+'</div>')
+            else:
+                r = response(url, self.original())
+            session.observe(r)
+            return r
+        report, groups = run_day(lambda q, *a: [CARD] if q == Q else [], DAY, QUERIES)
+        with patch.object(PublicSession, "get", get), patch("qa.naver_web_shadow.time.sleep"):
+            result = verify(report, groups, DAY)
+        self.assertEqual(result["body_sources"], {"publisher_fallback": 1})
+        self.assertEqual(result["fallback_reasons"], {"ARTICLE_MISMATCH": 1})
+        self.assertEqual(result["clock_sources"], {"original": 1})
 
     def test_missing_link_and_unverified_bodies(self):
         seen, result, doc = self.check("", self.original(), dict(CARD, naver_url=""))
