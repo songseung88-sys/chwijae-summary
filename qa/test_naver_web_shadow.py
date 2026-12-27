@@ -190,6 +190,24 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(news1_dateline(parsed["signed_lead"], "https://news1.kr/local/1"),
                              "홍길동, 김한글")
 
+    def test_only_matching_portal_metadata_can_supply_people_and_publication_time(self):
+        url = "https://n.news.naver.com/article/421/00123"
+        html = """<script type="application/ld+json">{"@type":"NewsArticle",
+                 "url":"https://n.news.naver.com/mnews/article/421/00123?sid=102",
+                 "author":[{"@type":"Person","name":"김한글 기자"},
+                 {"@type":"Organization","name":"신문사"},{"@type":"Person","name":"홍길동"}],
+                 "datePublished":"2026-12-25T23:20:00Z","dateModified":"2026-12-27T12:00:00Z"}
+                 </script>"""
+        for body, names, clock in (
+                (html, "김한글, 홍길동", "2026-12-25T23:20:00Z"),
+                (html.replace("00123", "00124"), "", None),
+                (html.replace("datePublished", "unrelated"), "김한글, 홍길동", None)):
+            with PublicSession() as session:
+                session.observe(response(url, body))
+                parsed = {}
+                self.assertEqual(session.publication(parsed, naver=True), clock)
+                self.assertEqual(parsed.get("reporters", ""), names)
+
     def test_korean_clocks_require_original_input_and_valid_time(self):
         from naver_web.adapter import header_clock
         for raw, expected in (

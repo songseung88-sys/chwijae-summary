@@ -61,6 +61,34 @@ def news1_dateline(body, url):
     return collector.normalize_reporter_text(", ".join(names), "뉴스1", host)
 
 
+def portal_metadata(soup, url):
+    """Allow author and clock metadata only for the current identified article."""
+    data = collector.news_jsonld(soup)
+    article_id = naver_id(url)
+    if not article_id:
+        return "", None
+    entity = data.get("mainEntityOfPage")
+    if isinstance(entity, dict):
+        entity = entity.get("@id")
+    ids = [x for x in (data.get("url"), entity) if isinstance(x, str) and x]
+    try:
+        matches_article = ids and all(naver_id(candidate) == article_id for candidate in ids)
+    except ValueError:
+        return "", None
+    if not matches_article:
+        return "", None
+    raw = data.get("author")
+    authors = raw if isinstance(raw, list) else [raw]
+    names = []
+    for author in authors:
+        if not isinstance(author, dict) or author.get("@type") != "Person":
+            continue
+        match = re.fullmatch(r"([가-힣]{2,4}?)(?:\s*기자)?", str(author.get("name") or "").strip())
+        if match and match[1] not in ("편집국", "편집부", "취재", "사진", "기자") and not match[1].endswith("팀"):
+            names.append(match[1])
+    return ", ".join(dict.fromkeys(names)), data.get("datePublished")
+
+
 class PublicSession(requests.Session):
     """Restrict parser requests, including redirects, to the public web."""
     def __init__(self):
@@ -180,6 +208,9 @@ class PublicSession(requests.Session):
             origin = soup.select_one("a.media_end_head_origin_link[href]")
             if origin:
                 parsed["linked_original"] = urljoin(response.url, origin["href"])
+            author, structured_time = portal_metadata(soup, response.url)
+            if author and not parsed.get("reporters"):
+                parsed["reporters"] = author
             # The generic collector may discard short datelines or photo captions.
             article = soup.select_one("#dic_area") or soup.select_one("#newsct_article")
             if article and not parsed.get("reporters"):
@@ -193,8 +224,10 @@ class PublicSession(requests.Session):
             return metadata
         if naver:
             stamp = soup.select_one("._ARTICLE_DATE_TIME[data-date-time]")
-            if stamp:
+            if stamp and timestamp(stamp["data-date-time"]):
                 return stamp["data-date-time"]
+            if timestamp(structured_time):
+                return structured_time
         for selector, attr in (('meta[property="article:published_time"]', "content"),
                                ('meta[name="datePublished"]', "content"),
                                ('meta[property="og:article:published_time"]', "content"),
