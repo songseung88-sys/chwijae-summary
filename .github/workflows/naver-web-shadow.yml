@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@v6
         if: steps.period.outputs.live == 'true'
         with:
-          ref: 'f307be4eb3cf761a98813d7b26a96484fac28d34'
+          ref: '5fef7a1c47f5ef0c37b7187ef0ecf67e90e4e6bc'
           persist-credentials: false
       - uses: actions/setup-python@v6
         if: steps.period.outputs.live == 'true'
