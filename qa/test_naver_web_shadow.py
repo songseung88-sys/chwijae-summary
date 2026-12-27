@@ -220,6 +220,31 @@ class HandoffTests(unittest.TestCase):
                 ("수정 2026.12.23 18:00", None), ("입력 1시간 전", None)):
             self.assertEqual(header_clock(raw, "입력"), expected, raw)
 
+    def test_optional_js_byline_cannot_overwrite_article_or_published_time(self):
+        url = "https://www.dailymedi.com/news/news_view.php?wr_id=999997"
+        raw = '<div id="viewHead"><div class="view_head"><div class="info"><span>2026.12.26 07:12</span></div></div></div>'
+        header = '<div id="reporterBox"><div class="report">김한글 기자</div></div>'
+        for rendered, author in ((response(url, header), "김한글"),
+                                 (response(url.replace("999997", "999998"), header), ""),
+                                 (RequestException("timeout"), "")):
+            with PublicSession() as session, patch.object(session, "rendered_response", side_effect=[rendered]):
+                session.observe(response(url, raw))
+                parsed = dict(ok=True, body="원본", phrase_count=1)
+                self.assertEqual(session.publication(parsed), "2026-12-26 07:12")
+                self.assertEqual(parsed["body"], "원본")
+                self.assertEqual(parsed.get("reporters", ""), author)
+                session.rendered_response.assert_called_once_with(url, "dailymedi.com")
+
+    def test_optional_byline_does_not_request_a_restricted_site_or_duplicate_a_name(self):
+        url = "https://www.dailymedi.com/news/news_view.php?wr_id=999997"
+        with PublicSession() as session, patch.object(session, "rendered_response") as view:
+            session.observe(response(url, '<div id="reporterBox"><div class="report">김한글 기자</div></div>'))
+            session.publication(dict(ok=True, phrase_count=1))
+            session.restricted_hosts.add("dailymedi.com")
+            session.observe(response(url, ""))
+            session.publication(dict(ok=True, phrase_count=1))
+            view.assert_not_called()
+
     def test_no_retries_after_publisher_restriction(self):
         url = "https://www.example.org/story"
         with PublicSession() as session, patch("socket.getaddrinfo") as dns:

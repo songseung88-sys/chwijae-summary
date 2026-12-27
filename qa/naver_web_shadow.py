@@ -14,7 +14,7 @@ import re
 import socket
 import time
 from unittest.mock import patch
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 import requests
@@ -30,8 +30,8 @@ RENDER_HEADERS = {
     "kukinews.com": ".view-header .publishDate",
     "chosun.com": ".article-dateline .inputDate",
     "biz.chosun.com": ".article-dateline .inputDate",
-    "dailymedi.com": "#reporterBox .report",
 }
+BYLINE_HEADERS = {"dailymedi.com": "#reporterBox .report"}
 # Restricted responses observed in the isolated GitHub runner. Do not retry
 # those publishers from the pilot. This list is not used by the production job.
 RUNNER_RESTRICTIONS = {"kukinews.com", "news1.kr", "businesspost.co.kr", "dealsite.co.kr"}
@@ -121,7 +121,8 @@ class PublicSession(requests.Session):
                 raise requests.RequestException("publisher redirect")
             if response.status == 200:
                 try:
-                    page.locator(RENDER_HEADERS[host]).first.wait_for(state="visible", timeout=5000)
+                    page.locator(BYLINE_HEADERS.get(host) or RENDER_HEADERS[host]).first.wait_for(
+                        state="visible", timeout=5000)
                     self.rendered["header"] += 1
                 except TimeoutError:
                     self.rendered["no_header"] += 1
@@ -171,6 +172,30 @@ class PublicSession(requests.Session):
         if response.status_code == 200:
             self.responses.append(response)
 
+    def supplement_byline(self, response, host):
+        """A slow script must not discard a publisher body already read successfully."""
+        from playwright.sync_api import Error as RenderError
+        url = urlsplit(response.url)
+        ids = parse_qs(url.query).get("wr_id", [])
+        if (host not in BYLINE_HEADERS or url.scheme != "https" or url.path != "/news/news_view.php"
+                or len(ids) != 1 or not ids[0].isdecimal() or host in self.restricted_hosts
+                or host_key(host) in self.restricted_keys or self.blocked):
+            return ""
+        try:
+            rendered = self.rendered_response(response.url, host)
+        except (requests.RequestException, RenderError):
+            if self.blocked:
+                raise SearchError("access_restricted")
+            self.rendered["byline_unavailable"] += 1
+            return ""
+        target = urlsplit(rendered.url)
+        if (rendered.status_code != 200 or target.path != url.path or
+                (target.hostname or "").removeprefix("www.") != host or
+                parse_qs(target.query).get("wr_id") != ids):
+            self.rendered["byline_unavailable"] += 1
+            return ""
+        return header_reporters(BeautifulSoup(rendered.text, "html.parser"), rendered.url)
+
     def publication(self, parsed, naver=False):
         metadata = parsed.get("published_at")
         if not self.responses:
@@ -182,6 +207,9 @@ class PublicSession(requests.Session):
             return metadata
         soup = BeautifulSoup(response.text, "html.parser")
         names = header_reporters(soup, response.url)
+        if (not naver and host in BYLINE_HEADERS and parsed.get("ok") and parsed.get("phrase_count")
+                and not names and not parsed.get("reporters")):
+            names = self.supplement_byline(response, host)
         if names and (not parsed.get("reporters") or naver):
             parsed["reporters"] = names
         if naver:
