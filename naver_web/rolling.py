@@ -14,7 +14,8 @@ VERSION = 1
 STATE = Path("outputs/naver-pilot/state.json")
 KEY = re.compile(r"[un]:[a-f0-9]{32}")
 REASONS = {"publisher_restricted", "date_conflict", "unverified_time", "outside_day",
-           "rejected", "verified", "deferred"}
+           "rejected", "verified", "deferred", "body_unavailable"}
+BODY_PATHS = {"naver", "publisher_fallback", "publisher_only", "prior_unknown"}
 
 
 def blank():
@@ -33,7 +34,8 @@ def read_state(path):
             raise SearchError("invalid_day")
         for row in entry["rows"]:
             if (not row["keys"] or not all(KEY.fullmatch(x) for x in row["keys"])
-                    or row["status"] not in REASONS or row["attempts"] not in (0, 1, 2)):
+                    or row["status"] not in REASONS or row["attempts"] not in (0, 1, 2)
+                    or row.get("body_path", "prior_unknown") not in BODY_PATHS):
                 raise SearchError("invalid_row")
         matched_indices([], [x["keys"] for x in entry["rows"]])
     return data
@@ -58,7 +60,7 @@ def target_days(now, state):
 
 
 def merge(entry, report, groups, day, now, verify, restricted, deadline):
-    """Re-scan all search cards. Never look up an already verified article again."""
+    """Re-scan all cards. A verified body can only be enriched, never downgraded."""
     if (report.get("state") != "complete" or report.get("completed") != 20
             or report.get("day") != str(day) or report.get("unique") != len(groups)
             or signature(groups) != report.get("union_keys")):
@@ -69,7 +71,8 @@ def merge(entry, report, groups, day, now, verify, restricted, deadline):
     current = report["union_keys"]
     mapping = matched_indices(prior, current)
     close = day < now.astimezone(KST).date()
-    selected, retry = [], []
+    selected, retry, enrich = [], [], set()
+    checks = {}
     for j, keys in enumerate(current):
         if j not in mapping:
             mapping[j] = len(rows)
@@ -83,6 +86,10 @@ def merge(entry, report, groups, day, now, verify, restricted, deadline):
             row["day_keys"] = row["keys"].copy()
         row["latest"] |= any(h.order == "latest" for h in groups[j])
         if row["status"] == "verified":
+            if not row["byline"] and row["attempts"] < 2 and (
+                    close or new_copy or "body_path" not in row):
+                retry.append(j)
+                enrich.add(j)
             continue
         if not row["attempts"]:
             selected.append(j)
@@ -96,25 +103,38 @@ def merge(entry, report, groups, day, now, verify, restricted, deadline):
         rejected = set(result["rejected_indices"])
         missing = set(result["missing_reporter_indices"])
         confirmed = set(selected) - set(pending) - rejected
+        paths = result.get("body_paths", {})
+        checks = {k: result[k] for k in ("publisher_checks", "naver_checks", "fallback_reasons",
+                                          "clock_sources") if k in result}
         if (not set(pending).issubset(selected) or not rejected.issubset(selected)
                 or set(pending) & rejected or not missing.issubset(confirmed)
                 or len(confirmed) != result["accepted"]
                 or len(selected) != result["processed"] + len(pending)
-                or not set(pending.values()) <= REASONS - {"verified", "rejected"}):
+                or not set(pending.values()) <= REASONS - {"verified", "rejected"}
+                or ("body_paths" in result and set(paths) != confirmed)
+                or not set(paths.values()) <= BODY_PATHS):
             raise SearchError("inconsistent_verification")
         for j in selected:
             row = rows[mapping[j]]
             status = pending.get(j, "rejected" if j in rejected else "verified")
             if status != "deferred":
+                if j in enrich:
+                    row["attempts"] += 1
+                    if j in confirmed and j not in missing:
+                        row["byline"] = True
+                    continue
                 row.update(status=status, attempts=row["attempts"] + 1,
                            byline=j in confirmed and j not in missing)
+                if j in confirmed:
+                    row["body_path"] = paths.get(j, "prior_unknown")
     slot = now.astimezone(KST).strftime("%Y-%m-%dT%H:%M")
     entry["slots"] = sorted(set(entry["slots"] + [slot]))
     # 'closed' means that a closing scan completed, not that all articles passed.
     entry["closed"] = close and not any(r["status"] == "deferred" for r in rows)
     entry["last"] = dict(visible=len(groups), new=len(rows)-len(prior),
                          matched=len(groups)-len(rows)+len(prior), selected=len(selected),
-                         retry=len(retry), search_seconds=report["wall_seconds"])
+                         retry=len(retry), byline_rechecks=len(enrich), checks=checks,
+                         search_seconds=report["wall_seconds"])
     return entry
 
 
@@ -130,6 +150,8 @@ def summary(day, entry):
                 rejected=len(rejected), rejected_indices=rejected,
                 pending=dict(Counter(pending.values())), pending_indices=list(pending),
                 pending_reasons=pending, reporters_found=accepted-len(missing),
+                body_sources=dict(Counter(r.get("body_path", "prior_unknown")
+                                          for r in rows if r["status"] == "verified")),
                 missing_reporter_indices=missing)
     meta = dict(day=str(day), state="complete", completed=20, failed=0, skipped=0,
                 unique=len(rows), latest=sum(r["latest"] for r in rows),

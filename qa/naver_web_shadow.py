@@ -14,7 +14,7 @@ import re
 import socket
 import time
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 import requests
@@ -22,6 +22,7 @@ import requests
 from collector import main as collector
 from naver_web.adapter import HEADER_RULES, header_reporters, labeled_time, prepare, timestamp
 from naver_web.core import KST, SearchError, original_key
+from naver_web.content import resolve_sources, selection, status
 from qa.test_collector_run_reliability import FakeDB
 
 
@@ -165,6 +166,9 @@ class PublicSession(requests.Session):
         if names and (not parsed.get("reporters") or naver):
             parsed["reporters"] = names
         if naver:
+            origin = soup.select_one("a.media_end_head_origin_link[href]")
+            if origin:
+                parsed["linked_original"] = urljoin(response.url, origin["href"])
             # The generic collector may discard short datelines or photo captions.
             article = soup.select_one("#dic_area")
             if article and not parsed.get("reporters"):
@@ -228,6 +232,7 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
     originals, copies = {}, {}
     indices = list(range(len(groups))) if selected is None else list(selected)
     diagnostics = {}
+    routes = {}
     order = iter(indices)
     deferred = set()
     with PublicSession() as session, patch.object(collector, "session", session):
@@ -245,12 +250,7 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
             return result, session.publication(result, is_naver)
 
         def source_state(data, stamp):
-            if not data:
-                return "absent"
-            err = data.get("error") or ""
-            kind = err if re.fullmatch(r"HTTP_\d{3}|PHRASE_NOT_FOUND|BODY_NOT_FOUND|PUBLISHER_RESTRICTED", err) else (
-                "read_error" if err else "ok")
-            return [kind, bool(timestamp(stamp)), bool(data.get("reporters"))]
+            return [status(data), bool(timestamp(stamp)), bool(data.get("reporters"))]
 
         def resolve(url, nav):
             index = next(order)
@@ -258,14 +258,10 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                 deferred.add(index)
                 diagnostics[index] = ["deferred", "deferred"]
                 return None, None
-            source, published = parse(collector.parse_original, url)
+            source, published, copy, sent = resolve_sources(url, nav, groups[index][0].publisher, day, parse)
             originals[original_key(url)] = source
-            sent = None
             if nav:
-                copy, sent = parse(collector.parse_naver, nav, True)
                 copies[nav] = copy
-            else:
-                copy = {}
             if not source.get("reporters") and not copy.get("reporters"):
                 for data in (source, copy):
                     author = (news1_dateline(data.get("signed_lead"), url)
@@ -274,14 +270,37 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                         data["reporters"] = author
                         break
             diagnostics[index] = [source_state(source, published), source_state(copy, sent)]
+            routes[index] = selection(source, copy)
             time.sleep(0.5)
             return published, sent
 
         candidates, pending = prepare(report, groups, day, resolve, selected=indices)
-    pending = [(i, "deferred" if i in deferred else
-                "publisher_restricted" if diagnostics[i][0][0] == "PUBLISHER_RESTRICTED"
-                and reason == "unverified_time" else reason) for i, reason in pending]
+    def hold(i, reason):
+        if i in deferred:
+            return "deferred"
+        if reason != "unverified_time":
+            return reason
+        original, naver = diagnostics[i]
+        if original[0] == "PUBLISHER_RESTRICTED" and naver[0] == "NO_LINK":
+            return "publisher_restricted"
+        if routes[i] == "unresolved":
+            return "body_unavailable"
+        return reason
+
+    pending = [(i, hold(i, reason)) for i, reason in pending]
+    # A failed HTTP read with a valid clock is not an editorial rejection.
+    retained = []
+    for candidate in candidates:
+        i = candidate["observation_index"]
+        if routes[i] == "unresolved" and not any(
+                side[0] in ("PHRASE_NOT_FOUND", "TARGET_PHRASE_NOT_CONFIRMED") for side in diagnostics[i]):
+            pending.append((i, "body_unavailable"))
+        else:
+            retained.append(candidate)
+    candidates = retained
     result = replay(candidates, day, originals, copies)
+    accepted = {c["observation_index"] for c in candidates} - set(result["rejected_indices"])
+    paths = {i: routes[i] for i in sorted(accepted)}
     flagged = sorted({i for i, _ in pending} | set(result["missing_reporter_indices"])
                      | set(result["rejected_indices"]))
     result.update(state="needs_review" if pending or result["rejected"] else "complete",
@@ -289,6 +308,11 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                   pending_indices=[i for i, _ in pending],
                   pending_reasons=dict(pending),
                   render_counts=dict(session.rendered),
+                  body_paths=paths, body_sources=dict(Counter(paths.values())),
+                  publisher_checks=dict(Counter(diagnostics[i][0][0] for i in routes)),
+                  naver_checks=dict(Counter(diagnostics[i][1][0] for i in routes)),
+                  fallback_reasons=dict(Counter(diagnostics[i][1][0] for i in paths
+                                                if paths[i] == "publisher_fallback")),
                   diagnostics={i: diagnostics[i] for i in flagged},
                   clock_sources=dict(Counter(c["time_source"] for c in candidates)),
                   seconds=round(time.monotonic()-started, 2))

@@ -34,7 +34,9 @@ class HandoffTests(unittest.TestCase):
                 html = """<span class="_ARTICLE_DATE_TIME" data-date-time="2026-12-26 10:20:00"></span>
                 <div class="media_end_head_journalist_name">홍길동 기자</div>
                 <div id="dic_area">취재를 종합하면 본지 취재결과 취재에 따르면 취재를 한 결과
-                본보 취재 결과 본지 확인결과 여섯 가지 표현을 모두 포함하는 기사입니다.</div>"""
+                본보 취재 결과 본지 확인결과 여섯 가지 표현을 모두 포함하는 기사입니다.
+                기사 전문이 충분한 길이여야 하고 제목과 요약만으로 승인되는 경우가 없어야 합니다.
+                운영 아카이브에 쓰는 본문 확인 절차와 같은 기준을 적용하는 예시입니다.</div>"""
             else:
                 html = "<html><h1>원문</h1></html>"
             r = response(url, html)
@@ -106,7 +108,8 @@ class HandoffTests(unittest.TestCase):
             html = ('<meta property="article:published_time" content="2026-12-26T07:00:00+09:00">'
                     '<div id="articleBody"><p>취재를 종합하면 시험 대상에 해당하는 문구를 포함한 기사입니다. '
                     '기존 본문 수집기가 짧은 안내 문장을 기사로 잘못 분류하지 않도록 하는 길이 조건도 함께 검사합니다. '
-                    '이번 시험에서는 두 번째 기사만 확인하고 첫 번째 기사는 저장한 상태를 그대로 유지합니다.</p></div>')
+                    '이번 시험에서는 두 번째 기사만 확인하고 첫 번째 기사는 저장한 상태를 그대로 유지합니다. '
+                    '저장소로 전달되는 글에는 머리말과 문단이 포함되며 미리보기는 사용할 수 없습니다.</p></div>')
             r = response(url, html)
             session.observe(r)
             return r
@@ -220,3 +223,89 @@ class HandoffTests(unittest.TestCase):
                 parsed = {}
                 session.publication(parsed, "naver.com" in url)
                 self.assertEqual(parsed.get("reporters", ""), expected)
+
+
+class PublisherFallbackTests(unittest.TestCase):
+    BODY = "취재를 종합하면 " + "발행 시각과 작성자를 각각 확인하고 서로 다른 기사 본문이 섞이지 않도록 점검했다. " * 4
+    STAMP = '<span class="_ARTICLE_DATE_TIME" data-date-time="2026-12-26 11:10:00"></span>'
+    SIGNED = '<div class="media_end_head_journalist_name">김한글 기자</div>'
+
+    def check(self, nav_html, orig_html=None, card=CARD):
+        report, groups = run_day(lambda q, *a: [card] if q == Q else [], DAY, QUERIES)
+        seen = []
+        def get(session, url, **kwargs):
+            seen.append(url)
+            naver = "news.naver.com" in url
+            body = nav_html if naver else orig_html
+            if isinstance(body, Exception):
+                raise body
+            r = response(url, body or "")
+            session.observe(r)
+            return r
+        memory = FakeDB()
+        with patch.object(PublicSession, "get", get), patch("qa.naver_web_shadow.time.sleep"), \
+                patch("qa.naver_web_shadow.FakeDB", return_value=memory):
+            result = verify(report, groups, DAY)
+        doc = next((d.data for d in memory.docs.values() if d.exists), None)
+        return seen, result, doc
+
+    def original(self):
+        return ('<meta property="article:published_time" content="2026-12-26T11:09:00+09:00">'
+                '<div class="reporter">홍길동 기자</div><div id="articleBody"><p>' + self.BODY + '</p></div>')
+
+    def test_portal_is_first_and_complete_copy_needs_no_extra_request(self):
+        seen, result, doc = self.check(self.STAMP + self.SIGNED + '<div id="dic_area">'+self.BODY+'</div>')
+        self.assertEqual(seen, [CARD["naver_url"]])
+        self.assertEqual(result["body_sources"], {"naver": 1})
+        self.assertEqual(doc["content_basis"], "NAVER")
+        self.assertEqual(doc["publisher_original"], CARD["publisher"])
+
+    def test_missing_teaser_mismatched_and_timeout_try_publisher_once(self):
+        for bad in ("<div>기사 준비 중</div>",
+                    '<div id="dic_area">취재를 종합하면 이 글은 예시 미리보기 문장에 해당한다.</div>',
+                    '<div id="dic_area">' + ("일반 기사입니다. " * 24) + '</div>',
+                    RequestException("offline")):
+            with self.subTest(kind=type(bad)):
+                seen, result, doc = self.check(bad, self.original())
+                self.assertEqual(seen, [CARD["naver_url"], CARD["original_url"]])
+                self.assertEqual(result["body_sources"], {"publisher_fallback": 1})
+                self.assertEqual(result["accepted"], 1)
+                self.assertEqual(doc["content_basis"], "ORIGINAL")
+                self.assertEqual(doc["reporters_resolved"], "홍길동")
+                self.assertEqual(doc["api_pubdate"], "2026-12-26T11:09:00+09:00")
+                self.assertEqual(doc["body_text_private"].strip(), self.BODY.strip())
+
+    def test_original_byline_does_not_replace_successful_naver_body(self):
+        nav = self.STAMP + '<div id="dic_area">'+self.BODY+'네이버 전송본의 문장입니다.</div>'
+        seen, result, doc = self.check(nav, self.original())
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(doc["reporters_resolved"], "홍길동")
+        self.assertIn("네이버 전송본", doc["body_text_private"])
+        self.assertEqual(result["body_sources"], {"naver": 1})
+
+    def test_missing_link_and_unverified_bodies(self):
+        seen, result, doc = self.check("", self.original(), dict(CARD, naver_url=""))
+        self.assertEqual(seen, [CARD["original_url"]])
+        self.assertEqual(result["body_sources"], {"publisher_only": 1})
+        _, result, doc = self.check(self.STAMP, "<article>취재를 종합하면</article>")
+        self.assertIsNone(doc)
+        self.assertEqual(result["pending"], {"body_unavailable": 1})
+
+    def test_portal_only_card_honors_explicit_publisher_link_without_repeating_portal(self):
+        link = '<a class="media_end_head_origin_link" href="https://example.org/story">기사원문</a>'
+        seen, result, _ = self.check(link, self.original(), dict(CARD, original_url=CARD["naver_url"]))
+        self.assertEqual(seen, [CARD["naver_url"], "https://example.org/story"])
+        self.assertEqual(result["body_sources"], {"publisher_fallback": 1})
+        seen, result, _ = self.check(self.STAMP, "", dict(CARD, original_url=CARD["naver_url"]))
+        self.assertEqual(seen, [CARD["naver_url"]])
+        self.assertEqual(result["pending"], {"body_unavailable": 1})
+
+    def test_quality_agrees_with_archive(self):
+        from naver_web.content import body_problem, collector
+        from qa.test_collector_run_reliability import function
+        env = dict(parser=collector, BODY_LIMIT=47500, MAX_BODY_PARTS=3)
+        function("archive/main.py", "body_quality", env)
+        for body in ("", "취재를 종합하면" + "가" * 40, self.BODY, self.BODY + "__NEXT_DATA__",
+                     "가"*200, "취재를 종합하면" + "가"*42000):
+            valid, code = env["body_quality"]({"body": body})
+            self.assertEqual(body_problem({"body": body}), code)

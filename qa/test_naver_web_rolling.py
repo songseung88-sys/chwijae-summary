@@ -100,10 +100,27 @@ class RollingTests(TestCase):
                   lambda d: discovery(d, 1, 2, 3, 4) if d == NOW.date() else discovery(d), next_check)
         self.assertEqual(next_check.call_count, 1)
         self.assertEqual(next_check.call_args.kwargs["restricted"], {"b"*32})
-        self.assertEqual(next_check.call_args.kwargs["selected"], [2, 3])
+        self.assertEqual(next_check.call_args.kwargs["selected"], [1, 2, 3])
         rows = read_state(self.path)["days"][str(NOW.date())]["rows"]
-        self.assertEqual([r["attempts"] for r in rows], [1, 1, 2, 2])
+        self.assertEqual([r["attempts"] for r in rows], [1, 2, 2, 2])
+        self.assertTrue(rows[1]["byline"])
         self.assertEqual(rows[0]["status"], "publisher_restricted")
+
+    def test_failed_byline_enrichment_cannot_erase_prior_approval(self):
+        def source(*args, **kwargs):
+            return dict(processed=1, accepted=1, pending_reasons={}, rejected_indices=[],
+                        body_paths={0: "publisher_fallback"}, missing_reporter_indices=[0])
+        def transient(*args, **kwargs):
+            return dict(processed=0, accepted=0, pending_reasons={0: "body_unavailable"},
+                        body_paths={}, rejected_indices=[], missing_reporter_indices=[])
+        self.tick(NOW, lambda d: discovery(d, 1), source)
+        log = self.tick(NOW + timedelta(hours=3),
+                        lambda d: discovery(d, 1) if d == NOW.date() else discovery(d), transient)
+        old = read_state(self.path)["days"][str(NOW.date())]["rows"][0]
+        self.assertEqual(old["status"], "verified")
+        self.assertEqual(old["body_path"], "publisher_fallback")
+        self.assertFalse(old["byline"])
+        self.assertIn('"publisher_fallback":1', log)
 
     def test_midnight_rollover_empty_prior_and_cache_validation(self):
         now = datetime(2027, 1, 1, 0, 53, tzinfo=KST)
