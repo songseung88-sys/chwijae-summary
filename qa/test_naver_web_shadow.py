@@ -57,3 +57,21 @@ class HandoffTests(unittest.TestCase):
                         "https://firestore.googleapis.com/"):
                 with self.assertRaises(RequestException):
                     session.send(Request("GET", url).prepare())
+
+    def test_labeled_clocks_exclude_modified_and_unrelated_times(self):
+        cases = (
+            ("www.kukinews.com", """<div class="box view-header"><div class="publishDate">
+             <span>승인 2026-12-26 20:45:24</span><span>수정 2026-12-27 01:02:03</span>
+             </div></div>""", "2026-12-26 20:45:24"),
+            ("www.chosun.com", """<div class="article-dateline">
+             <span class="inputDate">입력 2026.12.26. 00:35</span>
+             <span class="upDate">업데이트 2026.12.26. 08:12</span>
+             </div>""", "2026-12-26 00:35"),
+        )
+        for host, html, stamp in cases:
+            with PublicSession() as session:
+                session.observe(response("https://"+host+"/news/1", html))
+                self.assertEqual(session.publication({"published_at": "2026-12-25T15:35:00"}), stamp)
+            with PublicSession() as session:
+                session.observe(response("https://other.example.org/", html))
+                self.assertIsNone(session.publication({}))

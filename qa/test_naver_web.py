@@ -173,3 +173,25 @@ class AdapterTests(TestCase):
             with self.assertRaisesRegex(SearchError, "incomplete_batch"):
                 prepare(report, self.groups, DAY, lookup)
         lookup.assert_not_called()
+
+
+class PrivateComparisonTests(TestCase):
+    def test_prefixed_log_read_and_sanity_checks(self):
+        from naver_web.compare import audit
+        from io import StringIO
+        import json
+        keys = json.dumps([fingerprints(U)])
+        log = [f"2026-12-27T01:10:00Z KEYS latest {keys}", f"KEYS union {keys}",
+               'SUMMARY {"state":"complete","completed":20,"failed":0,"skipped":0,'
+               '"day":"2026-12-26","latest":1,"unique":1}']
+        csv = ("날짜,기사 시각,기사 원문 링크,네이버 뉴스 링크\n"
+               f"{DAY},{DAY}T07:20:00+09:00,{U},\n")
+        self.assertEqual(audit(log, StringIO(csv), 1)["union"]["common"], 1)
+        with self.assertRaises(ValueError):
+            audit(log[1:], StringIO(csv), 1)
+        with self.assertRaises(ValueError):
+            audit(log, StringIO(csv), 2)
+        with self.assertRaises(ValueError):
+            audit(log, StringIO(csv.replace("07:20:00+09:00", "23:20:00+00:00")), 1)
+        with self.assertRaises(ValueError):
+            audit(log[:-1], StringIO(csv), 1)

@@ -17,7 +17,7 @@ from bs4 import BeautifulSoup
 import requests
 
 from collector import main as collector
-from naver_web.adapter import prepare, timestamp
+from naver_web.adapter import labeled_time, prepare, timestamp
 from naver_web.core import KST, SearchError, original_key
 from qa.test_collector_run_reliability import FakeDB
 
@@ -57,11 +57,20 @@ class PublicSession(requests.Session):
             self.responses.append(response)
 
     def publication(self, parsed, naver=False):
-        if timestamp(parsed.get("published_at")):
-            return parsed["published_at"]
+        metadata = parsed.get("published_at")
         if not self.responses:
-            return None
-        soup = BeautifulSoup(self.responses[-1].text, "html.parser")
+            return metadata
+        response = self.responses[-1]
+        if (not naver and timestamp(metadata)
+                and urlsplit(response.url).hostname not in ("www.chosun.com", "chosun.com",
+                                                             "www.kukinews.com", "kukinews.com")):
+            return metadata
+        soup = BeautifulSoup(response.text, "html.parser")
+        shown = labeled_time(soup, response.url)
+        if shown:
+            return shown
+        if timestamp(metadata):
+            return metadata
         if naver:
             stamp = soup.select_one("._ARTICLE_DATE_TIME[data-date-time]")
             if stamp:
@@ -101,6 +110,8 @@ def replay(candidates, day, originals, copies):
     return dict(processed=len(docs), accepted=len(accepted),
                 rejected=len(docs)-len(accepted),
                 reporters_found=sum(bool(d["reporters_resolved"]) for d in accepted),
+                missing_reporter_indices=[c["observation_index"] for c in candidates
+                                          if not db.docs[collector.doc_id(c["original_url"])].data["reporters_resolved"]],
                 by_source=dict(Counter(d["final_source"] for d in docs)),
                 phrase_totals=[sum(d["phrase_counts"][p] for d in accepted)
                                for p in collector.TARGET_PHRASES])

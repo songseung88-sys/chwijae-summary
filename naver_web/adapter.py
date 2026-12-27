@@ -1,6 +1,7 @@
 """Translate complete web discoveries to the collector's existing input schema."""
 from datetime import datetime
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 import re
 
 from .core import KST, SearchError, naver_id, original_key, signature
@@ -19,6 +20,27 @@ def timestamp(value):
         except (ValueError, TypeError, OverflowError):
             return None
     return (result if result.tzinfo else result.replace(tzinfo=KST)).astimezone(KST)
+
+
+def labeled_time(soup, url):
+    """Use the article's displayed clock, excluding edits, comments and related news."""
+    host = urlsplit(url).hostname
+    if host in {"www.kukinews.com", "kukinews.com"}:
+        selector = ".view-header .publishDate span"
+        pattern = r"승인\s*(\d{4}-\d\d-\d\d)\s+(\d\d:\d\d(?::\d\d)?)"
+    elif host in {"www.chosun.com", "chosun.com"}:
+        selector = ".article-dateline .inputDate"
+        pattern = r"(?:입력\s*)?(\d{4}\.\d\d\.\d\d)\.?\s+(\d\d:\d\d)"
+    else:
+        return None
+    for tag in soup.select(selector):
+        match = re.fullmatch(pattern, tag.get_text(" ", strip=True))
+        if match:
+            day, clock = match.groups()
+            value = day.replace(".", "-") + " " + clock
+            if timestamp(value):
+                return value
+    return None
 
 
 def links(group):
