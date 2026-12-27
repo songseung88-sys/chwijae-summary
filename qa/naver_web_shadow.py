@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 import requests
 
 from collector import main as collector
-from naver_web.adapter import labeled_time, prepare, timestamp
+from naver_web.adapter import HEADER_RULES, header_reporters, labeled_time, prepare, timestamp
 from naver_web.core import KST, SearchError, original_key
 from qa.test_collector_run_reliability import FakeDB
 
@@ -27,6 +27,7 @@ from qa.test_collector_run_reliability import FakeDB
 RENDER_HEADERS = {
     "kukinews.com": ".view-header .publishDate",
     "chosun.com": ".article-dateline .inputDate",
+    "biz.chosun.com": ".article-dateline .inputDate",
 }
 # Restricted responses observed in the isolated GitHub runner. Do not retry
 # those publishers from the pilot. This list is not used by the production job.
@@ -148,10 +149,19 @@ class PublicSession(requests.Session):
         if not self.responses:
             return metadata
         response = self.responses[-1]
-        if (not naver and timestamp(metadata)
-                and (urlsplit(response.url).hostname or "").removeprefix("www.") not in RENDER_HEADERS):
+        host = (urlsplit(response.url).hostname or "").removeprefix("www.")
+        if (not naver and timestamp(metadata) and parsed.get("reporters")
+                and host not in RENDER_HEADERS and host not in HEADER_RULES):
             return metadata
         soup = BeautifulSoup(response.text, "html.parser")
+        names = header_reporters(soup, response.url)
+        if names and (not parsed.get("reporters") or naver):
+            parsed["reporters"] = names
+        if naver:
+            # The generic collector may discard short datelines or photo captions.
+            article = soup.select_one("#dic_area")
+            if article and not parsed.get("reporters"):
+                parsed["signed_lead"] = article.get_text("\n", strip=True)[:750]
         shown = labeled_time(soup, response.url)
         if shown:
             return shown
@@ -241,7 +251,8 @@ def verify(report, groups, day):
                 copy = {}
             if not source.get("reporters") and not copy.get("reporters"):
                 for data in (source, copy):
-                    author = news1_dateline(data.get("body"), url)
+                    author = (news1_dateline(data.get("signed_lead"), url)
+                              or news1_dateline(data.get("body"), url))
                     if author:
                         data["reporters"] = author
                         break

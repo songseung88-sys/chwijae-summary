@@ -166,3 +166,30 @@ class HandoffTests(unittest.TestCase):
             with PublicSession() as session:
                 session.observe(response("https://www.example.org/1", body))
                 self.assertEqual(session.publication({}), expected)
+
+    def test_verified_publisher_clocks_and_joint_bylines(self):
+        samples = [
+            ("viva100.com", '<div class="news_tit_wrap"><div class="news_date">배포일 2026-12-23 17:00 수정일 2026-12-23 17:01 발행일 2026-12-24 5면</div></div>', "17:00"),
+            ("dizzotv.com", '<div class="headline"><div class="input_date"><span>등록 2026.12.23 17:43 / 수정 2026.12.23 19:21</span></div></div>', "17:43"),
+            ("dailymedi.com", '<div id="viewHead"><div class="view_head"><div class="info"><span>2026.12.23 12:31</span></div></div></div>', "12:31"),
+            ("kyeonggi.com", '<div class="article_tit_wrap"><div class="article_date">승인 <span>2026-12-23 20:38</span></div></div>', "20:38"),
+            ("yonhapnewstv.co.kr", '<div id="articleHeader"><div class="reporter-info"><span>입력 2026-12-23 07:23</span></div></div>', "07:23"),
+            ("biz.chosun.com", '<div class="article-dateline"><span class="inputDate">입력 2026.12.23. 06:00</span></div>', "06:00"),
+        ]
+        for host, html, clock in samples:
+            with self.subTest(host=host), PublicSession() as session:
+                session.observe(response("https://"+host+"/1", html))
+                self.assertEqual(session.publication({"published_at": "2026-12-22 23:00:00",
+                                                      "reporters": "홍길동"}), "2026-12-23 "+clock)
+        for url, html, expected in (
+            ("https://www.newdaily.co.kr/1", '<div class="article-etc"><ul class="article-reporter"><li>특별취재팀=홍길동 (사회부) 기자</li></ul></div>', "홍길동"),
+            ("https://www.greened.kr/1", '<div id="article-view-content-div"><p>김한글 기자</p><p class="auto-martop-20">홍길동 기자 test@example.org</p></div>', "홍길동"),
+            ("https://www.kyeonggi.com/1", '<div id="article_wrap"><div class="report_box"><div class="profile_tit"><div>홍길동 기자 foo@example.org</div></div></div></div>', "홍길동"),
+            ("https://n.news.naver.com/article/123/00012", '<div class="media_end_head_info_journalist"><em class="media_end_head_journalist_name">홍길동 기자</em><em class="media_end_head_journalist_name">김한글 기자</em></div>', "홍길동, 김한글"),
+            ("https://www.greened.kr/1", '<p class="auto-martop-20">홍길동 기자 test@example.org</p>', ""),
+        ):
+            with self.subTest(url=url), PublicSession() as session:
+                session.observe(response(url, html))
+                parsed = {}
+                session.publication(parsed, "naver.com" in url)
+                self.assertEqual(parsed.get("reporters", ""), expected)

@@ -23,13 +23,28 @@ def timestamp(value):
     return (result if result.tzinfo else result.replace(tzinfo=KST)).astimezone(KST)
 
 
+HEADER_RULES = {
+    # Only a labelled clock inside the article header. Distribution, not print issue date.
+    "kyeonggi.com": (".article_tit_wrap .article_date", "승인"),
+    "dizzotv.com": (".headline .input_date span", "등록"),
+    "viva100.com": (".news_tit_wrap .news_date", "배포일"),
+    "dailymedi.com": ("#viewHead .view_head .info > span:first-of-type", ""),
+    "yonhapnewstv.co.kr": ("#articleHeader .reporter-info span", "입력"),
+    "newdaily.co.kr": (".article-etc .article-date span", "입력"),
+}
+
+
 def labeled_time(soup, url):
     """Use the article's displayed clock, excluding edits, comments and related news."""
-    host = urlsplit(url).hostname
-    if host in {"www.kukinews.com", "kukinews.com"}:
+    host = (urlsplit(url).hostname or "").removeprefix("www.")
+    if host in HEADER_RULES:
+        selector, label = HEADER_RULES[host]
+        pattern = (re.escape(label) + r"\s*[:：]?\s*(\d{4}[.-]\d\d[.-]\d\d)\.?\s+"
+                   r"(\d\d:\d\d(?::\d\d)?)(?=\s|$|/|수정|발행일)")
+    elif host == "kukinews.com":
         selector = ".view-header .publishDate span, .view-header .publishDate"
         pattern = r"승인\s*[:：]?\s*(\d{4}-\d\d-\d\d)\s+(\d\d:\d\d(?::\d\d)?)(?=\s|$)"
-    elif host in {"www.chosun.com", "chosun.com"}:
+    elif host in {"chosun.com", "biz.chosun.com"}:
         selector = ".article-dateline .inputDate"
         pattern = r"(?:입력\s*)?(\d{4}\.\d\d\.\d\d)\.?\s+(\d\d:\d\d(?::\d\d)?)(?=\s|$)"
     else:
@@ -51,6 +66,31 @@ def labeled_time(soup, url):
             if timestamp(value):
                 clocks.add(value)
     return clocks.pop() if len(clocks) == 1 else None
+
+
+def header_reporters(soup, url):
+    """Preserve joint bylines. Do not infer a name from the article or a generic footer."""
+    host = (urlsplit(url).hostname or "").removeprefix("www.")
+    if naver_id(url):
+        selector = ".media_end_head_info_journalist .media_end_head_journalist_name"
+    elif host == "newdaily.co.kr":
+        selector = ".article-etc .article-reporter li"
+    elif host == "kyeonggi.com":
+        selector = "#article_wrap .report_box .profile_tit > div"
+    elif host == "greened.kr":
+        selector = "#article-view-content-div > p.auto-martop-20"
+    else:
+        return ""
+    names = []
+    for node in soup.select(selector):
+        raw = " ".join(node.stripped_strings)
+        if host == "newdaily.co.kr":
+            raw = re.sub(r"^(?:특별)?취재팀\s*=\s*", "", raw)
+            raw = re.sub(r"\s*\([가-힣]{1,10}부\)\s*", " ", raw)
+        match = re.fullmatch(r"([가-힣]{2,4})\s*기자(?:\s+[\w.+-]+@[\w.-]+)?", raw.strip())
+        if match and not match[1].endswith("팀") and match[1] not in ("취재", "사진", "기자", "공동"):
+            names.append(match[1])
+    return ", ".join(dict.fromkeys(names))
 
 
 def links(group):
