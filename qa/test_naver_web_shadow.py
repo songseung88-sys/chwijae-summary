@@ -92,6 +92,31 @@ class HandoffTests(unittest.TestCase):
                 verify(self.report, self.groups, DAY)
             replay.assert_not_called()
 
+    def test_rolling_selection_and_expired_budget(self):
+        from naver_web.rolling import merge, summary
+        from naver_web.core import KST
+        from datetime import datetime
+        now = datetime.combine(DAY, datetime.min.time(), KST)
+        alternate = dict(CARD, original_url="https://example.org/b", naver_url="")
+        report, groups = run_day(lambda q, *a: [CARD, alternate] if q == Q else [], DAY, QUERIES)
+        report["wall_seconds"] = 1
+        calls = []
+        def get(session, url, **_):
+            calls.append(url)
+            html = ('<meta property="article:published_time" content="2026-12-26T07:00:00+09:00">'
+                    '<div id="articleBody"><p>취재를 종합하면 시험 대상에 해당하는 문구를 포함한 기사입니다.</p></div>')
+            r = response(url, html)
+            session.observe(r)
+            return r
+        with patch.object(PublicSession, "get", get), patch("qa.naver_web_shadow.time.sleep"):
+            empty = merge(None, report, groups, DAY, now, verify, set(), 0)
+            self.assertFalse(calls)
+            self.assertEqual(summary(DAY, empty)[1]["pending"], {"deferred": 2})
+            empty["rows"][0].update(status="verified", attempts=1, byline=True)
+            full = merge(empty, report, groups, DAY, now, verify, set(), None)
+            self.assertEqual(calls, [alternate["original_url"]])
+            self.assertEqual(summary(DAY, full)[1]["accepted"], 2)
+
     def test_no_private_hosts_or_api(self):
         with PublicSession() as session:
             for url in ("http://127.0.0.1/", "http://169.254.169.254/",

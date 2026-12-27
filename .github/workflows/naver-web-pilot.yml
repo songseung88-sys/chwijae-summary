@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: naver-web-read-only-pilot
+  group: ${{ (contains(github.event.head_commit.message, '[naver-web-live]') || contains(github.event.head_commit.message, '[naver-web-body]')) && 'naver-web-read-only-pilot' || 'naver-web-offline' }}
   cancel-in-progress: false
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           python -m pip install --quiet --only-binary=:all: -r naver_web/requirements.txt
           python -m playwright install chromium --only-shell
       - name: Offline regressions
-        run: python -m unittest qa.test_naver_web qa.test_naver_web_dom qa.test_naver_web_shadow qa.test_collector_run_reliability qa.test_canonical_article_dedup qa.test_target_phrase_expansion qa.test_article_body_extraction qa.test_publisher_site_recovery
+        run: python -m unittest qa.test_naver_web qa.test_naver_web_dom qa.test_naver_web_shadow qa.test_naver_web_rolling qa.test_collector_run_reliability qa.test_canonical_article_dedup qa.test_target_phrase_expansion qa.test_article_body_extraction qa.test_publisher_site_recovery
       - name: Run an explicitly requested read-only test on public pages
         if: contains(github.event.head_commit.message, '[naver-web-live]') || contains(github.event.head_commit.message, '[naver-web-body]')
         shell: python

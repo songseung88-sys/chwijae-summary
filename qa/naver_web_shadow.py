@@ -8,6 +8,7 @@ from contextlib import ExitStack, redirect_stdout
 from datetime import datetime
 import io
 import ipaddress
+import hashlib
 import os
 import re
 import socket
@@ -32,6 +33,10 @@ RENDER_HEADERS = {
 # Restricted responses observed in the isolated GitHub runner. Do not retry
 # those publishers from the pilot. This list is not used by the production job.
 RUNNER_RESTRICTIONS = {"kukinews.com", "news1.kr", "businesspost.co.kr", "dealsite.co.kr"}
+
+
+def host_key(host):
+    return hashlib.sha256(host.lower().removeprefix("www.").encode()).hexdigest()[:32]
 
 
 def news1_dateline(body, url):
@@ -64,11 +69,13 @@ class PublicSession(requests.Session):
         self.browser = None
         self.rendered = Counter()
         self.restricted_hosts = set(RUNNER_RESTRICTIONS) if os.getenv("GITHUB_ACTIONS") == "true" else set()
+        self.restricted_keys = set()
         self.restricted = False
         self.hooks["response"].append(self.observe)
 
     def publisher_restricted(self, host):
         self.restricted_hosts.add(host.removeprefix("www."))
+        self.restricted_keys.add(host_key(host))
         self.restricted = True
         raise requests.RequestException("publisher access restricted")
 
@@ -123,7 +130,7 @@ class PublicSession(requests.Session):
                 or self.blocked):
             raise requests.RequestException("unapproved destination")
         publisher = host.removeprefix("www.")
-        if publisher in self.restricted_hosts:
+        if publisher in self.restricted_hosts or host_key(publisher) in self.restricted_keys:
             self.publisher_restricted(host)
         answers = socket.getaddrinfo(host, u.port or 443, type=socket.SOCK_STREAM)
         if not answers or any(not ipaddress.ip_address(a[4][0]).is_global for a in answers):
@@ -216,11 +223,16 @@ def replay(candidates, day, originals, copies):
                                for p in collector.TARGET_PHRASES])
 
 
-def verify(report, groups, day):
+def verify(report, groups, day, *, selected=None, restricted=None, deadline=None):
     started = time.monotonic()
     originals, copies = {}, {}
-    diagnostics = []
+    indices = list(range(len(groups))) if selected is None else list(selected)
+    diagnostics = {}
+    order = iter(indices)
+    deferred = set()
     with PublicSession() as session, patch.object(collector, "session", session):
+        if restricted is not None:
+            session.restricted_keys = restricted
         def parse(fn, url, is_naver=False):
             session.responses.clear()
             session.restricted = False
@@ -241,6 +253,11 @@ def verify(report, groups, day):
             return [kind, bool(timestamp(stamp)), bool(data.get("reporters"))]
 
         def resolve(url, nav):
+            index = next(order)
+            if deadline is not None and time.monotonic() >= deadline:
+                deferred.add(index)
+                diagnostics[index] = ["deferred", "deferred"]
+                return None, None
             source, published = parse(collector.parse_original, url)
             originals[original_key(url)] = source
             sent = None
@@ -256,12 +273,13 @@ def verify(report, groups, day):
                     if author:
                         data["reporters"] = author
                         break
-            diagnostics.append([source_state(source, published), source_state(copy, sent)])
+            diagnostics[index] = [source_state(source, published), source_state(copy, sent)]
             time.sleep(0.5)
             return published, sent
 
-        candidates, pending = prepare(report, groups, day, resolve)
-    pending = [(i, "publisher_restricted" if diagnostics[i][0][0] == "PUBLISHER_RESTRICTED"
+        candidates, pending = prepare(report, groups, day, resolve, selected=indices)
+    pending = [(i, "deferred" if i in deferred else
+                "publisher_restricted" if diagnostics[i][0][0] == "PUBLISHER_RESTRICTED"
                 and reason == "unverified_time" else reason) for i, reason in pending]
     result = replay(candidates, day, originals, copies)
     flagged = sorted({i for i, _ in pending} | set(result["missing_reporter_indices"])

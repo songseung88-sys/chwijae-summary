@@ -125,7 +125,7 @@ def reuse_approved(report, day, approved):
     return {i: ids[j] for i, j in matches.items()}
 
 
-def prepare(report, groups, day, resolve_times, *, approved=()):
+def prepare(report, groups, day, resolve_times, *, approved=(), selected=None):
     """resolve_times(original, naver) provides *publication* timestamps, never update times.
 
     No read or write is performed for an incomplete batch. Review exceptions separately
@@ -137,7 +137,12 @@ def prepare(report, groups, day, resolve_times, *, approved=()):
         raise SearchError("incomplete_batch")
     existing = reuse_approved(report, day, approved)
     candidates, pending = [], []
-    for index, group in enumerate(groups):
+    indices = list(range(len(groups))) if selected is None else list(selected)
+    if (any(type(i) is not int or not 0 <= i < len(groups) for i in indices)
+            or len(indices) != len(set(indices))):
+        raise SearchError("invalid_selection")
+    for index in indices:
+        group = groups[index]
         if index in existing:
             continue  # Never create a second document or overwrite a prior approval.
         original, naver = links(group)

@@ -9,13 +9,35 @@ from .adapter import timestamp
 from .core import compare, fingerprints, matched_indices
 
 
-def read_pilot(lines):
+def read_pilot(lines, target=None):
     summary = None
     shadow = None
     keys = dict(latest=[], union=[])
+    tick = None
+    seen = False
     for line in lines:
         # Plain stdout, or the UTC prefix from the GitHub job log.
         line = re.sub(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z\s+", "", line.strip())
+        if line.startswith("TICK "):
+            if tick is not None:
+                raise ValueError("Unclosed tick")
+            tick = date.fromisoformat(json.loads(line[5:]))
+            if target is None or tick == target:
+                if seen or summary is not None:
+                    raise ValueError("Specify one day with --day")
+                seen = True
+                keys["intraday"] = []
+            continue
+        if line.startswith("END_TICK "):
+            if tick is None or str(tick) != json.loads(line[9:]):
+                raise ValueError("Wrong tick boundary")
+            if (target is None or target == tick) and (
+                    not summary or summary.get("day") != str(tick) or shadow is None):
+                raise ValueError("Missing daily verification")
+            tick = None
+            continue
+        if target is not None and tick is not None and target != tick:
+            continue
         if line.startswith("SUMMARY "):
             if summary is not None:
                 raise ValueError("Expected one pilot run")
@@ -27,16 +49,18 @@ def read_pilot(lines):
             if shadow is not None:
                 raise ValueError("Expected one verification result")
             shadow = json.loads(line[7:])
-    if (not summary or summary.get("state") != "complete" or summary.get("completed") != 20
+    if (tick is not None or not summary or (target and summary.get("day") != str(target))
+            or summary.get("state") != "complete" or summary.get("completed") != 20
             or summary.get("failed") != 0 or summary.get("skipped") != 0):
         raise ValueError("Incomplete search day")
-    if len(keys["latest"]) != summary["latest"] or len(keys["union"]) != summary["unique"]:
+    if (len(keys["latest"]) != summary["latest"] or len(keys["union"]) != summary["unique"]
+            or (seen and len(keys["intraday"]) != summary["intraday"])):
         raise ValueError("Missing fingerprint block")
     for rows in keys.values():
         if any(not row or not all(re.fullmatch("[un]:[a-f0-9]{32}", x) for x in row)
                for row in rows):
             raise ValueError("Invalid fingerprint")
-    return date.fromisoformat(summary["day"]), keys, shadow
+    return date.fromisoformat(summary["day"]), keys, shadow, summary
 
 
 def compare_verification(approved, union, result):
@@ -79,8 +103,8 @@ def compare_verification(approved, union, result):
                 rejected_approved_indices=sorted(links[i] for i in rejected if i in links))
 
 
-def audit(log, reference, count):
-    day, keys, shadow = read_pilot(log)
+def audit(log, reference, count, target=None):
+    day, keys, shadow, meta = read_pilot(log, target)
     rows = csv.DictReader(reference)
     columns = {"날짜", "기사 시각", "기사 원문 링크", "네이버 뉴스 링크"}
     if not columns.issubset(rows.fieldnames or []):
@@ -95,8 +119,15 @@ def audit(log, reference, count):
         approved.append(fingerprints(row["기사 원문 링크"], row["네이버 뉴스 링크"]))
     if len(approved) != count:
         raise ValueError("Check the approved daily count and reference day")
-    return {"day": str(day), **{label: compare(approved, items) for label, items in keys.items()},
-            "body": compare_verification(approved, keys["union"], shadow)}
+    out = {"day": str(day), **{label: compare(approved, items) for label, items in keys.items()},
+           "body": compare_verification(approved, keys["union"], shadow)}
+    if "intraday" in keys:
+        slots = [s for s in meta["slots"] if s.startswith(str(day) + "T")]
+        out.update(closed=meta["closed"], slots=slots, reporters_found=shadow["reporters_found"],
+                   pending_reasons=shadow["pending"])
+        if not slots:
+            out["intraday"] = None
+    return out
 
 
 if __name__ == "__main__":
@@ -104,7 +135,8 @@ if __name__ == "__main__":
     parser.add_argument("log")
     parser.add_argument("reference")
     parser.add_argument("--approved-count", type=int, required=True)
+    parser.add_argument("--day", type=date.fromisoformat)
     args = parser.parse_args()
     with open(args.log, encoding="utf-8-sig") as log, \
             open(args.reference, encoding="utf-8-sig", newline="") as reference:
-        print(json.dumps(audit(log, reference, args.approved_count), ensure_ascii=False))
+        print(json.dumps(audit(log, reference, args.approved_count, args.day), ensure_ascii=False))
