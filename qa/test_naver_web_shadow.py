@@ -68,7 +68,7 @@ class HandoffTests(unittest.TestCase):
         db = Mock()
         query = db.collection.return_value.order_by.return_value
         query.limit.side_effect = lambda limit: Mock(stream=lambda: docs[:limit])
-        model = dict(primary="사회", secondary="교육", tertiary="없음", tags=[],
+        model = dict(primary="사회", secondary="교육", tertiary="없음", topic_tags=[],
                      confidence=0.8, reason_short="시험")
         counts = []
         with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture", "CLASSIFY_LIMIT": "100",

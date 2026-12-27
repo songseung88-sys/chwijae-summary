@@ -30,7 +30,7 @@ RENDER_HEADERS = {
 }
 # Restricted responses observed in the isolated GitHub runner. Do not retry
 # those publishers from the pilot. This list is not used by the production job.
-RUNNER_RESTRICTIONS = {"kukinews.com", "news1.kr"}
+RUNNER_RESTRICTIONS = {"kukinews.com", "news1.kr", "businesspost.co.kr", "dealsite.co.kr"}
 
 
 def news1_dateline(body, url):
