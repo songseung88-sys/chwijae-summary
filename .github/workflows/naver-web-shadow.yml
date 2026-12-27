@@ -1,0 +1,70 @@
+name: Naver News three-hour shadow
+
+# Temporary, read-only trial. The only file on main is this launcher.
+# 00:53, 03:53, ... 21:53 Asia/Seoul. Cron is UTC. No production environment.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/naver-web-shadow.yml']
+  schedule:
+    - cron: '53 */3 27-31 12 *'
+    - cron: '53 */3 1-24 1 *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: naver-web-read-only-pilot
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    if: github.repository == 'songseung88-sys/chwijae-summary' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Limit live tests to the pre-change comparison period
+        id: period
+        shell: bash
+        run: |
+          day=$(TZ=Asia/Seoul date +%Y%m%d%H)
+          if [[ "$day" -ge 2026122700 && "$day" -lt 2027012507 ]]; then
+            echo 'live=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Trial closed. No search or article access.'
+          fi
+      - uses: actions/checkout@v6
+        if: steps.period.outputs.live == 'true'
+        with:
+          ref: 'f307be4eb3cf761a98813d7b26a96484fac28d34'
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        if: steps.period.outputs.live == 'true'
+        with:
+          python-version: '3.12'
+      - name: Install isolated collector dependencies
+        if: steps.period.outputs.live == 'true'
+        run: |
+          python -m pip install --quiet --only-binary=:all: -r naver_web/requirements.txt
+          python -m playwright install chromium --only-shell
+      - name: Restore public fingerprints and verification statuses
+        uses: actions/cache/restore@v5
+        if: steps.period.outputs.live == 'true'
+        with:
+          path: outputs/naver-pilot/state.json
+          key: naver-shadow-20261227-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            naver-shadow-20261227-v1-
+      - name: Scan public pages and verify the delta in memory
+        id: tick
+        if: steps.period.outputs.live == 'true'
+        run: /usr/bin/time -v python -u -m naver_web.rolling
+      - name: Save only the fingerprint ledger and stop flags
+        uses: actions/cache/save@v5
+        if: >-
+          ${{ !cancelled() && steps.period.outputs.live == 'true' &&
+          (steps.tick.outcome == 'success' || steps.tick.outcome == 'failure') &&
+          hashFiles('outputs/naver-pilot/state.json') != '' }}
+        with:
+          path: outputs/naver-pilot/state.json
+          key: naver-shadow-20261227-v1-${{ github.run_id }}-${{ github.run_attempt }}
