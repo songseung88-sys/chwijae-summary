@@ -104,7 +104,9 @@ class HandoffTests(unittest.TestCase):
         def get(session, url, **_):
             calls.append(url)
             html = ('<meta property="article:published_time" content="2026-12-26T07:00:00+09:00">'
-                    '<div id="articleBody"><p>취재를 종합하면 시험 대상에 해당하는 문구를 포함한 기사입니다.</p></div>')
+                    '<div id="articleBody"><p>취재를 종합하면 시험 대상에 해당하는 문구를 포함한 기사입니다. '
+                    '기존 본문 수집기가 짧은 안내 문장을 기사로 잘못 분류하지 않도록 하는 길이 조건도 함께 검사합니다. '
+                    '이번 시험에서는 두 번째 기사만 확인하고 첫 번째 기사는 저장한 상태를 그대로 유지합니다.</p></div>')
             r = response(url, html)
             session.observe(r)
             return r
