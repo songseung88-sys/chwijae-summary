@@ -21,8 +21,8 @@ import requests
 
 from collector import main as collector
 from naver_web.adapter import HEADER_RULES, header_reporters, labeled_time, prepare, timestamp
-from naver_web.core import KST, SearchError, original_key
-from naver_web.content import resolve_sources, selection, status
+from naver_web.core import KST, SearchError, naver_id, original_key
+from naver_web.content import publisher_link, resolve_sources, selection, status
 from qa.test_collector_run_reliability import FakeDB
 
 
@@ -30,7 +30,10 @@ RENDER_HEADERS = {
     "kukinews.com": ".view-header .publishDate",
     "chosun.com": ".article-dateline .inputDate",
     "biz.chosun.com": ".article-dateline .inputDate",
+    "n.news.naver.com": ".media_end_head_journalist_name, .byline_s",
 }
+# These papers regularly returned an article without a byline in the static copy.
+RENDER_PORTAL_FOR = {"news1.kr", "nongmin.com"}
 # Restricted responses observed in the isolated GitHub runner. Do not retry
 # those publishers from the pilot. This list is not used by the production job.
 RUNNER_RESTRICTIONS = {"kukinews.com", "news1.kr", "businesspost.co.kr", "dealsite.co.kr"}
@@ -69,6 +72,7 @@ class PublicSession(requests.Session):
         self.stack = ExitStack()
         self.browser = None
         self.rendered = Counter()
+        self.render_portal = False
         self.restricted_hosts = set(RUNNER_RESTRICTIONS) if os.getenv("GITHUB_ACTIONS") == "true" else set()
         self.restricted_keys = set()
         self.restricted = False
@@ -91,23 +95,31 @@ class PublicSession(requests.Session):
             pw = self.stack.enter_context(sync_playwright())
             self.browser = self.stack.enter_context(pw.chromium.launch())
         page = self.browser.new_page(locale="ko-KR", timezone_id="Asia/Seoul")
+        portal = host == "n.news.naver.com"
+        def stop():
+            self.rendered["restricted"] += 1
+            if portal:
+                self.blocked = True
+                raise requests.RequestException("access restricted")
+            self.publisher_restricted(host)
         try:
             response = page.goto(url, wait_until="domcontentloaded", timeout=20000)
-            if not response or (urlsplit(page.url).hostname or "").removeprefix("www.") != host:
+            destination = (urlsplit(page.url).hostname or "").removeprefix("www.")
+            if (response and response.status in (401, 403, 429)) or (
+                    portal and destination in {"nid.naver.com", "captcha.naver.com"}):
+                stop()
+            if (not response or destination != host or (portal and naver_id(url) != naver_id(page.url))):
                 self.rendered["unexpected_page"] += 1
                 raise requests.RequestException("publisher redirect")
-            if response.status in (401, 403, 429):
-                self.rendered["restricted"] += 1
-                self.publisher_restricted(host)
             if response.status == 200:
                 try:
-                    page.locator(RENDER_HEADERS[host]).first.wait_for(state="visible", timeout=5000)
+                    page.locator(RENDER_HEADERS[host]).first.wait_for(
+                        state="attached" if portal else "visible", timeout=2000 if portal else 5000)
                     self.rendered["header"] += 1
                 except TimeoutError:
                     self.rendered["no_header"] += 1
                 if page.locator('iframe[src*="captcha"], input[name=captcha]').first.is_visible():
-                    self.rendered["restricted"] += 1
-                    self.publisher_restricted(host)
+                    stop()
             result = requests.Response()
             result.status_code = response.status
             result.url = page.url
@@ -136,7 +148,8 @@ class PublicSession(requests.Session):
         answers = socket.getaddrinfo(host, u.port or 443, type=socket.SOCK_STREAM)
         if not answers or any(not ipaddress.ip_address(a[4][0]).is_global for a in answers):
             raise requests.RequestException("nonpublic destination")
-        if publisher in RENDER_HEADERS and u.scheme == "https":
+        if (publisher in RENDER_HEADERS and u.scheme == "https"
+                and (publisher != "n.news.naver.com" or (self.render_portal and naver_id(request.url)))):
             return self.rendered_response(request.url, publisher)
         return super().send(request, **kwargs)
 
@@ -233,6 +246,7 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
     indices = list(range(len(groups))) if selected is None else list(selected)
     diagnostics = {}
     routes = {}
+    resolved_links = {}
     order = iter(indices)
     deferred = set()
     with PublicSession() as session, patch.object(collector, "session", session):
@@ -258,14 +272,17 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                 deferred.add(index)
                 diagnostics[index] = ["deferred", "deferred"]
                 return None, None
+            session.render_portal = (urlsplit(url).hostname or "").removeprefix("www.") in RENDER_PORTAL_FOR
             source, published, copy, sent = resolve_sources(url, nav, groups[index][0].publisher, day, parse)
-            originals[original_key(url)] = source
+            primary = publisher_link(url, copy) or url
+            resolved_links[index] = original_key(primary)
+            originals[resolved_links[index]] = source
             if nav:
                 copies[nav] = copy
             if not source.get("reporters") and not copy.get("reporters"):
                 for data in (source, copy):
-                    author = (news1_dateline(data.get("signed_lead"), url)
-                              or news1_dateline(data.get("body"), url))
+                    author = (news1_dateline(data.get("signed_lead"), primary)
+                              or news1_dateline(data.get("body"), primary))
                     if author:
                         data["reporters"] = author
                         break
@@ -292,6 +309,7 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
     retained = []
     for candidate in candidates:
         i = candidate["observation_index"]
+        candidate["original_url"] = resolved_links[i]
         if routes[i] == "unresolved" and not any(
                 side[0] in ("PHRASE_NOT_FOUND", "TARGET_PHRASE_NOT_CONFIRMED") for side in diagnostics[i]):
             pending.append((i, "body_unavailable"))

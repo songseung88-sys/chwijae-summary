@@ -31,7 +31,31 @@ HEADER_RULES = {
     "dailymedi.com": ("#viewHead .view_head .info > span:first-of-type", ""),
     "yonhapnewstv.co.kr": ("#articleHeader .reporter-info span", "입력"),
     "newdaily.co.kr": (".article-etc .article-date span", "입력"),
+    "mdilbo.com": (".article_head .info_view .txt_info", "입력"),
+    "worklaw.co.kr": ("ul.view_wrap > li > p", "등록"),
+    "nongmin.com": (".view_cont .view_data .inr", "입력"),
+    "newstomato.com": (".rn_sti_case .rn_sdate", ""),
 }
+
+
+def header_clock(text, label):
+    """Read one local header clock, including Korean AM/PM and padded separators."""
+    prefix = (r"(?:기사\s*|최초\s*)?" + re.escape(label) + r"(?:일시|일|시간)?\s*[:：]?\s*"
+              if label else "")
+    match = re.match(
+        prefix + r"(\d{4})\s*[./년-]\s*(\d{1,2})\s*[./월-]\s*(\d{1,2})[.일]?\s+"
+        r"(?:\([월화수목금토일]\)\s*)?(?:(오전|오후)\s*)?(\d{1,2}):(\d\d)(:\d\d)?"
+        r"(?=\s|$|[/|,·]|수정|발행일)", text)
+    if not match:
+        return None
+    year, month, day, period, hours, minutes, seconds = match.groups()
+    hour = int(hours)
+    if period:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if period == "오후" else 0)
+    value = f"{year}-{month:0>2}-{day:0>2} {hour:02d}:{minutes}{seconds or ''}"
+    return value if timestamp(value) else None
 
 
 def labeled_time(soup, url):
@@ -39,8 +63,9 @@ def labeled_time(soup, url):
     host = (urlsplit(url).hostname or "").removeprefix("www.")
     if host in HEADER_RULES:
         selector, label = HEADER_RULES[host]
-        pattern = (re.escape(label) + r"\s*[:：]?\s*(\d{4}[.-]\d\d[.-]\d\d)\.?\s+"
-                   r"(\d\d:\d\d(?::\d\d)?)(?=\s|$|/|수정|발행일)")
+        clocks = {header_clock(tag.get_text(" ", strip=True), label) for tag in soup.select(selector)}
+        clocks.discard(None)
+        return clocks.pop() if len(clocks) == 1 else None
     elif host == "kukinews.com":
         selector = ".view-header .publishDate span, .view-header .publishDate"
         pattern = r"승인\s*[:：]?\s*(\d{4}-\d\d-\d\d)\s+(\d\d:\d\d(?::\d\d)?)(?=\s|$)"
@@ -79,6 +104,10 @@ def header_reporters(soup, url):
         selector = "#article_wrap .report_box .profile_tit > div"
     elif host == "greened.kr":
         selector = "#article-view-content-div > p.auto-martop-20"
+    elif host == "mdilbo.com":
+        selector = ".article_head .info_view strong a"
+    elif host == "dailymedi.com":
+        selector = ".addr > div"
     else:
         return ""
     names = []
@@ -88,7 +117,10 @@ def header_reporters(soup, url):
             raw = re.sub(r"^(?:특별)?취재팀\s*=\s*", "", raw)
             raw = re.sub(r"\s*\([가-힣]{1,10}부\)\s*", " ", raw)
         match = re.fullmatch(r"([가-힣]{2,4})\s*기자(?:\s+[\w.+-]+@[\w.-]+)?", raw.strip())
-        if match and not match[1].endswith("팀") and match[1] not in ("취재", "사진", "기자", "공동"):
+        if host == "dailymedi.com" and not match:
+            match = re.fullmatch(r"([가-힣]{2,4})\s*(?:기자)?\s*[(<\[]?\s*[\w.+-]+@dailymedi\.com\s*[)>\]]?", raw.strip(), re.I)
+        if (match and not match[1].endswith("팀")
+                and match[1] not in ("취재", "사진", "기자", "공동", "관리자", "편집부", "편집국", "광고", "제보", "문의")):
             names.append(match[1])
     return ", ".join(dict.fromkeys(names))
 

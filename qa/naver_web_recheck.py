@@ -4,7 +4,6 @@ The keys are from the pilot's own public search logs (52032826571, 52033581153).
 No archive records, article text, author names, private hashes or target URLs.
 Use a case only if it is independently rediscovered by the normal search.
 """
-from collections import Counter
 from datetime import date
 import re
 from unittest.mock import patch
@@ -76,7 +75,10 @@ def clues(response):
             ident = tag.get("id", "")
             return tag.name + ("#"+ident if re.fullmatch("[a-zA-Z_-]{2,48}", ident) else "") + "".join("."+s for s in names[:1])
         label = next((s for s in ("입력","승인","등록","수정","발행","기자명","기자","@") if s in text), "-")
-        out[kind].append([css(node.parent), css(node), label])
+        shape = re.sub(r"[\w.+-]+@[\w.-]+", "@", text[:80])
+        shape = re.sub(r"[가-힣]", "K", re.sub(r"\d", "d", shape))
+        shape = re.sub(r"[^Kd@. /:()|-]", "_", shape)
+        out[kind].append([css(node.parent), css(node), label, shape])
     return out
 
 
@@ -101,15 +103,15 @@ def recheck(day):
                 trace["clues"] = clues(resp)
             details.append(trace)
         return stamp
-    def examine(r, g, d, **kw):
-        return verify(r, g, d, **kw)
     with patch.object(PublicSession, "publication", observe):
         for i, name in indices.items():
             details.clear()
-            result = examine(report, groups, day, selected=[i])
+            result = verify(report, groups, day, selected=[i])
             emit("CASE", dict(day=str(day), index=name, accepted=result["accepted"],
                               reporter=result["reporters_found"], pending=result["pending"],
-                              source=result["by_source"], checks=details))
+                              source=result["body_sources"], checks=details,
+                              pub=result["publisher_checks"], nav=result["naver_checks"],
+                              render=result["render_counts"]))
     emit("RECHECK", dict(day=str(day), recovered=len(indices), planned=len(cases),
                          missing=sorted(set(cases)-set(indices.values()))))
 
