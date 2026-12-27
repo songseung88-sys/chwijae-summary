@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 
 from requests import Request, RequestException, Response
 from classifier import main as classifier
-from qa.naver_web_shadow import PublicSession, news1_dateline, verify
+from qa.naver_web_shadow import PublicSession, verify
+from naver_web.content import news1_dateline
 from qa.test_collector_run_reliability import Document, FakeDB
 from qa.test_target_phrase_expansion import load_targets
 from qa.test_naver_web import Q, QUERIES, CARD, DAY
@@ -312,6 +313,15 @@ class PublisherFallbackTests(unittest.TestCase):
         self.assertEqual(doc["content_basis"], "NAVER")
         self.assertEqual(doc["publisher_original"], CARD["publisher"])
 
+    def test_joint_signature_avoids_a_redundant_request_to_a_restricted_publisher(self):
+        card = dict(CARD, original_url="https://www.news1.kr/politics/1", publisher="뉴스1")
+        nav = (self.STAMP + '<div id="dic_area"><span class="end_photo_org">사진 설명</span>'
+               '(서울=뉴스1) 홍길동 김한글 기자 = ' + self.BODY + '</div>')
+        seen, result, doc = self.check(nav, None, card)
+        self.assertEqual(seen, [CARD["naver_url"]])
+        self.assertEqual(doc["reporters_resolved"], "홍길동, 김한글")
+        self.assertEqual(result["publisher_checks"], {"NOT_NEEDED": 1})
+
     def test_missing_teaser_mismatched_and_timeout_try_publisher_once(self):
         for bad in ("<div>기사 준비 중</div>",
                     '<div id="dic_area">취재를 종합하면 이 글은 예시 미리보기 문장에 해당한다.</div>',
@@ -395,6 +405,14 @@ class PublisherFallbackTests(unittest.TestCase):
         _, result, doc = self.check(self.STAMP, "<article>취재를 종합하면</article>")
         self.assertIsNone(doc)
         self.assertEqual(result["pending"], {"body_unavailable": 1})
+
+    def test_a_failed_read_and_a_nonmatch_are_not_a_verified_exclusion(self):
+        for text in ("", "본문 준비 중", "본문에서 해당 표현을 확인할 수 없습니다. " * 15):
+            _, result, doc = self.check(self.STAMP + '<div id="dic_area">'+text+'</div>',
+                                        RequestException("timeout"))
+            self.assertEqual(result["pending"], {"body_unavailable": 1})
+            self.assertEqual(result["rejected"], 0)
+            self.assertIsNone(doc)
 
     def test_portal_only_card_honors_explicit_publisher_link_without_repeating_portal(self):
         link = '<a class="media_end_head_origin_link" href="https://example.org/story">기사원문</a>'

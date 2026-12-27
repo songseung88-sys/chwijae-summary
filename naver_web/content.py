@@ -1,9 +1,30 @@
 """Pilot content selection. Same quality gate as archive/main.py:body_quality."""
+import re
 from urllib.parse import urlsplit
 
 from collector import main as collector
 from .adapter import timestamp
 from .core import naver_id
+
+
+def news1_dateline(body, url):
+    """Only accept a signed News1 dateline at the beginning of the article."""
+    host = (urlsplit(url).hostname or "").removeprefix("www.")
+    if host != "news1.kr":
+        return ""
+    # The portal can prepend image captions. Never search the rest of the body.
+    lead = re.sub(r"[\u200b\u2060\ufeff]", "", body or "")
+    matches = re.findall(
+        r"^\s*\([^()\n]{1,24}\s*=\s*뉴스1\s*\)\s*"
+        r"([가-힣]{2,4}(?:[ ,·ㆍ]+[가-힣]{2,4}){0,4}?)\s+기자\s*=",
+        "\n".join(lead[:600].splitlines()[:3]), flags=re.MULTILINE,
+    )
+    if len(matches) != 1:
+        return ""
+    names = re.split(r"[ ,·ㆍ]+", matches[0])
+    if any(name in ("취재", "사진", "공동", "뉴스", "현장") or name.endswith("팀") for name in names):
+        return ""
+    return collector.normalize_reporter_text(", ".join(names), "뉴스1", host)
 
 
 def body_problem(parsed):
@@ -29,8 +50,18 @@ def usable(parsed):
     problem = body_problem(parsed)
     if not problem and parsed.get("ok") and parsed.get("phrase_count", 0) > 0:
         return parsed
+    error = parsed.get("error")
+    if error == "PHRASE_NOT_FOUND" and problem == "BODY_TOO_SHORT":
+        error = problem
     return dict(parsed, ok=False, body="", paragraphs=[], phrase_count=0, phrase_counts={},
-                phrase_contexts=[], secondary={}, error=parsed.get("error") or problem or "PARSE_ERROR")
+                phrase_contexts=[], secondary={}, error=error or problem or "PARSE_ERROR")
+
+
+def confirmed_absence(diagnostics):
+    """An unreadable source cannot establish that the phrase is absent."""
+    missing = {"PHRASE_NOT_FOUND", "TARGET_PHRASE_NOT_CONFIRMED"}
+    outcomes = {row[0] for row in diagnostics} - {"NO_LINK", "NOT_NEEDED"}
+    return bool(outcomes) and outcomes <= missing
 
 
 def status(parsed):
@@ -75,6 +106,9 @@ def resolve_sources(url, nav, publisher, day, parse):
         raw, sent = parse(collector.parse_naver, nav, True)
         copy = usable(raw)
     primary = publisher_link(url, copy)
+    # Use a verified signed lead before deciding whether the publisher needs a request.
+    if copy and not copy.get("reporters"):
+        copy["reporters"] = news1_dateline(copy.get("signed_lead", copy.get("body")), primary)
     need_body = not copy.get("ok")
     when = timestamp(sent)
     need_header = not copy.get("reporters") or not when or when.date() != day
@@ -84,6 +118,8 @@ def resolve_sources(url, nav, publisher, day, parse):
     if primary and (need_body or need_header):
         raw, published = parse(collector.parse_original, primary)
         source = usable(raw)
+        if not source.get("reporters") and not copy.get("reporters"):
+            source["reporters"] = news1_dateline(source.get("body"), primary)
     if not source.get("publisher"):
         host = urlsplit(primary).hostname if primary else ""
         source["publisher"] = collector.normalize_publisher(publisher, host)

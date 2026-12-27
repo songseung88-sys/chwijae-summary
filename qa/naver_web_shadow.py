@@ -22,7 +22,7 @@ import requests
 from collector import main as collector
 from naver_web.adapter import HEADER_RULES, header_reporters, labeled_time, prepare, timestamp
 from naver_web.core import KST, SearchError, naver_id, original_key
-from naver_web.content import publisher_link, resolve_sources, selection, status
+from naver_web.content import confirmed_absence, publisher_link, resolve_sources, selection, status
 from qa.test_collector_run_reliability import FakeDB
 
 
@@ -39,26 +39,6 @@ RUNNER_RESTRICTIONS = {"kukinews.com", "news1.kr", "businesspost.co.kr", "dealsi
 
 def host_key(host):
     return hashlib.sha256(host.lower().removeprefix("www.").encode()).hexdigest()[:32]
-
-
-def news1_dateline(body, url):
-    """Only accept a signed News1 dateline at the beginning of the article."""
-    host = (urlsplit(url).hostname or "").removeprefix("www.")
-    if host != "news1.kr":
-        return ""
-    # The portal can prepend image captions. Never search the rest of the body.
-    lead = re.sub(r"[\u200b\u2060\ufeff]", "", body or "")
-    matches = re.findall(
-        r"^\s*\([^()\n]{1,24}\s*=\s*뉴스1\s*\)\s*"
-        r"([가-힣]{2,4}(?:[ ,·ㆍ]+[가-힣]{2,4}){0,4}?)\s+기자\s*=",
-        "\n".join(lead[:600].splitlines()[:3]), flags=re.MULTILINE,
-    )
-    if len(matches) != 1:
-        return ""
-    names = re.split(r"[ ,·ㆍ]+", matches[0])
-    if any(name in ("취재", "사진", "공동", "뉴스", "현장") or name.endswith("팀") for name in names):
-        return ""
-    return collector.normalize_reporter_text(", ".join(names), "뉴스1", host)
 
 
 def portal_metadata(soup, url):
@@ -316,12 +296,6 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
             originals[resolved_links[index]] = source
             if nav:
                 copies[nav] = copy
-            if not source.get("reporters") and not copy.get("reporters"):
-                for data in (source, copy):
-                    author = news1_dateline(data.get("signed_lead", data.get("body")), primary)
-                    if author:
-                        data["reporters"] = author
-                        break
             diagnostics[index] = [source_state(source, published), source_state(copy, sent)]
             routes[index] = selection(source, copy)
             first, posted = timestamp(published), timestamp(sent)
@@ -358,8 +332,7 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
     for candidate in candidates:
         i = candidate["observation_index"]
         candidate["original_url"] = resolved_links[i]
-        if routes[i] == "unresolved" and not any(
-                side[0] in ("PHRASE_NOT_FOUND", "TARGET_PHRASE_NOT_CONFIRMED") for side in diagnostics[i]):
+        if routes[i] == "unresolved" and not confirmed_absence(diagnostics[i]):
             pending.append((i, "body_unavailable"))
         else:
             retained.append(candidate)
