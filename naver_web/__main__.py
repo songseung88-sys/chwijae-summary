@@ -24,6 +24,17 @@ def main(verify=None):
             report, groups = run_day(partial(fetch_page, context), args.day, TARGET_SEARCH_QUERIES)
             context.close()
     report["wall_seconds"] = round(time.monotonic()-start, 2)
+    # Flush the independently completed search before any slow publisher work.
+    # A missing SHADOW result means that body verification did not finish.
+    for order in ("latest", "union"):
+        keys = report.get(order + "_keys", [])
+        if args.fingerprints:
+            for i in range(0, len(keys), 20):
+                print("KEYS", order, json.dumps(keys[i:i+20], separators=(",", ":")))
+    for row in report["runs"]:
+        print("QUERY", json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+    summary = {k: v for k, v in report.items() if k not in ("runs", "union_keys", "latest_keys")}
+    print("SUMMARY", json.dumps(summary, ensure_ascii=False, separators=(",", ":")), flush=True)
     shadow = None
     if verify and report["state"] == "complete":
         try:
@@ -31,14 +42,6 @@ def main(verify=None):
         except SearchError as exc:
             shadow = dict(state="incomplete", error=str(exc))
         print("SHADOW", json.dumps(shadow, ensure_ascii=False, separators=(",", ":")), flush=True)
-    for order in ("latest", "union"):
-        keys = report.pop(order + "_keys", [])
-        if args.fingerprints:
-            for i in range(0, len(keys), 20):
-                print("KEYS", order, json.dumps(keys[i:i+20], separators=(",", ":")))
-    for row in report.pop("runs"):
-        print("QUERY", json.dumps(row, ensure_ascii=False, separators=(",", ":")))
-    print("SUMMARY", json.dumps(report, ensure_ascii=False, separators=(",", ":")), flush=True)
     if report["state"] != "complete":
         return 1
     return 2 if shadow and shadow["state"] != "complete" else 0

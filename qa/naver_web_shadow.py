@@ -8,6 +8,7 @@ from contextlib import ExitStack, redirect_stdout
 from datetime import datetime
 import io
 import ipaddress
+import os
 import re
 import socket
 import time
@@ -27,6 +28,9 @@ RENDER_HEADERS = {
     "kukinews.com": ".view-header .publishDate",
     "chosun.com": ".article-dateline .inputDate",
 }
+# Restricted responses observed in the isolated GitHub runner. Do not retry
+# those publishers from the pilot. This list is not used by the production job.
+RUNNER_RESTRICTIONS = {"kukinews.com", "news1.kr"}
 
 
 def news1_dateline(body, url):
@@ -34,13 +38,14 @@ def news1_dateline(body, url):
     host = (urlsplit(url).hostname or "").removeprefix("www.")
     if host != "news1.kr":
         return ""
-    match = re.match(
-        r"^\s*\([^()\n]{1,24}=뉴스1\)\s*([가-힣]{2,4}(?:[ ,·]+[가-힣]{2,4}){0,4})\s+기자\s*=",
-        body or "",
+    # The portal can prepend image captions. Never search the rest of the body.
+    matches = re.findall(
+        r"^\s*\([^()\n]{1,24}\s*=\s*뉴스1\)\s*([가-힣]{2,4}(?:[ ,·]+[가-힣]{2,4}){0,4})\s+기자\s*=",
+        "\n".join((body or "")[:600].splitlines()[:3]), flags=re.MULTILINE,
     )
-    if not match:
+    if len(matches) != 1:
         return ""
-    names = re.split(r"[ ,·]+", match.group(1))
+    names = re.split(r"[ ,·]+", matches[0])
     if any(name in ("취재", "사진", "공동", "뉴스", "현장") or name.endswith("팀") for name in names):
         return ""
     return collector.normalize_reporter_text(", ".join(names), "뉴스1", host)
@@ -57,7 +62,14 @@ class PublicSession(requests.Session):
         self.stack = ExitStack()
         self.browser = None
         self.rendered = Counter()
+        self.restricted_hosts = set(RUNNER_RESTRICTIONS) if os.getenv("GITHUB_ACTIONS") == "true" else set()
+        self.restricted = False
         self.hooks["response"].append(self.observe)
+
+    def publisher_restricted(self, host):
+        self.restricted_hosts.add(host.removeprefix("www."))
+        self.restricted = True
+        raise requests.RequestException("publisher access restricted")
 
     def close(self):
         self.stack.close()
@@ -77,7 +89,7 @@ class PublicSession(requests.Session):
                 raise requests.RequestException("publisher redirect")
             if response.status in (401, 403, 429):
                 self.rendered["restricted"] += 1
-                raise requests.RequestException("publisher access restricted")
+                self.publisher_restricted(host)
             if response.status == 200:
                 try:
                     page.locator(RENDER_HEADERS[host]).first.wait_for(state="visible", timeout=5000)
@@ -86,7 +98,7 @@ class PublicSession(requests.Session):
                     self.rendered["no_header"] += 1
                 if page.locator('iframe[src*="captcha"], input[name=captcha]').first.is_visible():
                     self.rendered["restricted"] += 1
-                    raise requests.RequestException("publisher access restricted")
+                    self.publisher_restricted(host)
             result = requests.Response()
             result.status_code = response.status
             result.url = page.url
@@ -109,10 +121,12 @@ class PublicSession(requests.Session):
                 or host in ("search.naver.com", "metadata.google.internal")
                 or self.blocked):
             raise requests.RequestException("unapproved destination")
+        publisher = host.removeprefix("www.")
+        if publisher in self.restricted_hosts:
+            self.publisher_restricted(host)
         answers = socket.getaddrinfo(host, u.port or 443, type=socket.SOCK_STREAM)
         if not answers or any(not ipaddress.ip_address(a[4][0]).is_global for a in answers):
             raise requests.RequestException("nonpublic destination")
-        publisher = host.removeprefix("www.")
         if publisher in RENDER_HEADERS and u.scheme == "https":
             return self.rendered_response(request.url, publisher)
         return super().send(request, **kwargs)
@@ -124,6 +138,8 @@ class PublicSession(requests.Session):
                     or b"captcha.naver.com" in response.content[:20000].lower()):
                 self.blocked = True
                 raise requests.RequestException("access restricted")
+        elif response.status_code in (401, 403, 429):
+            self.publisher_restricted(host)
         if response.status_code == 200:
             self.responses.append(response)
 
@@ -177,11 +193,14 @@ def replay(candidates, day, originals, copies):
     if len(docs) != len(candidates):
         raise SearchError("legacy_document_id_collision")
     accepted = [d for d in docs if d["status"] == "accepted"]
+    by_index = {c["observation_index"]: db.docs[collector.doc_id(c["original_url"])].data
+                for c in candidates}
     return dict(processed=len(docs), accepted=len(accepted),
                 rejected=len(docs)-len(accepted),
+                rejected_indices=sorted(i for i, d in by_index.items() if d["status"] != "accepted"),
                 reporters_found=sum(bool(d["reporters_resolved"]) for d in accepted),
-                missing_reporter_indices=[c["observation_index"] for c in candidates
-                                          if not db.docs[collector.doc_id(c["original_url"])].data["reporters_resolved"]],
+                missing_reporter_indices=sorted(i for i, d in by_index.items()
+                                                if d["status"] == "accepted" and not d["reporters_resolved"]),
                 by_source=dict(Counter(d["final_source"] for d in docs)),
                 phrase_totals=[sum(d["phrase_counts"][p] for d in accepted)
                                for p in collector.TARGET_PHRASES])
@@ -194,16 +213,20 @@ def verify(report, groups, day):
     with PublicSession() as session, patch.object(collector, "session", session):
         def parse(fn, url, is_naver=False):
             session.responses.clear()
+            session.restricted = False
             result = fn(url)
             if session.blocked:
                 raise SearchError("access_restricted")
+            if session.restricted:
+                result["error"] = "PUBLISHER_RESTRICTED"
+                return result, None
             return result, session.publication(result, is_naver)
 
         def source_state(data, stamp):
             if not data:
                 return "absent"
-            err = data.get("error", "")
-            kind = err if re.fullmatch(r"HTTP_\d{3}|PHRASE_NOT_FOUND|BODY_NOT_FOUND", err) else (
+            err = data.get("error") or ""
+            kind = err if re.fullmatch(r"HTTP_\d{3}|PHRASE_NOT_FOUND|BODY_NOT_FOUND|PUBLISHER_RESTRICTED", err) else (
                 "read_error" if err else "ok")
             return [kind, bool(timestamp(stamp)), bool(data.get("reporters"))]
 
@@ -227,11 +250,15 @@ def verify(report, groups, day):
             return published, sent
 
         candidates, pending = prepare(report, groups, day, resolve)
+    pending = [(i, "publisher_restricted" if diagnostics[i][0][0] == "PUBLISHER_RESTRICTED"
+                and reason == "unverified_time" else reason) for i, reason in pending]
     result = replay(candidates, day, originals, copies)
-    flagged = sorted({i for i, _ in pending} | set(result["missing_reporter_indices"]))
+    flagged = sorted({i for i, _ in pending} | set(result["missing_reporter_indices"])
+                     | set(result["rejected_indices"]))
     result.update(state="needs_review" if pending or result["rejected"] else "complete",
                   pending=dict(Counter(reason for _, reason in pending)),
                   pending_indices=[i for i, _ in pending],
+                  pending_reasons=dict(pending),
                   render_counts=dict(session.rendered),
                   diagnostics={i: diagnostics[i] for i in flagged},
                   clock_sources=dict(Counter(c["time_source"] for c in candidates)),

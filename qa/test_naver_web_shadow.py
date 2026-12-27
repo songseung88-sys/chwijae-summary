@@ -99,6 +99,28 @@ class HandoffTests(unittest.TestCase):
         url = "https://www.news1.kr/news/123"
         line = "(서울=뉴스1) 홍길동 김한글 기자 = 기사 본문"
         self.assertEqual(news1_dateline(line, url), "홍길동, 김한글")
+        self.assertEqual(news1_dateline("사진 설명\n" + line, url), "홍길동, 김한글")
+        self.assertFalse(news1_dateline(line + "\n" + line, url))
         self.assertFalse(news1_dateline(line, "https://www.example.org"))
         self.assertFalse(news1_dateline("본문 인용 " + line, url))
         self.assertFalse(news1_dateline("(서울=뉴스1) 공동 취재팀 기자 = 기사", url))
+
+    def test_no_retries_after_publisher_restriction(self):
+        url = "https://www.example.org/story"
+        with PublicSession() as session, patch("socket.getaddrinfo") as dns:
+            with self.assertRaises(RequestException):
+                session.observe(response(url, "", 403))
+            with self.assertRaises(RequestException):
+                session.send(Request("GET", url + "2").prepare())
+            self.assertFalse(session.blocked)
+            dns.assert_not_called()
+
+    def test_structured_time_only_for_an_unambiguous_header(self):
+        header = '<div class="article-head"><span class="info-text">입력 2026.12.26 16:10</span></div>'
+        update = header.replace("입력", "수정").replace("16:10", "16:15")
+        for body, expected in ((header + update, "2026-12-26 16:10"), (update, None),
+                               (header + header.replace("16:10", "17:00"), None),
+                               (header.replace("article-head", "comments"), None)):
+            with PublicSession() as session:
+                session.observe(response("https://www.example.org/1", body))
+                self.assertEqual(session.publication({}), expected)

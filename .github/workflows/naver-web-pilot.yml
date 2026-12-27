@@ -29,9 +29,19 @@ jobs:
           python -m playwright install chromium --only-shell
       - name: Offline regressions
         run: python -m unittest qa.test_naver_web qa.test_naver_web_dom qa.test_naver_web_shadow qa.test_collector_run_reliability qa.test_canonical_article_dedup qa.test_target_phrase_expansion qa.test_article_body_extraction qa.test_publisher_site_recovery
-      - name: Read public search results only
-        if: contains(github.event.head_commit.message, '[naver-web-live]') && !contains(github.event.head_commit.message, '[naver-web-body]')
-        run: /usr/bin/time -v python -u -m naver_web --fingerprints
-      - name: Read public results and rehearse collector with memory-only data
-        if: contains(github.event.head_commit.message, '[naver-web-body]')
-        run: /usr/bin/time -v python -u -m qa.naver_web_shadow --fingerprints
+      - name: Run an explicitly requested read-only test on public pages
+        if: contains(github.event.head_commit.message, '[naver-web-live]') || contains(github.event.head_commit.message, '[naver-web-body]')
+        shell: python
+        run: |
+          from datetime import date
+          import json, os, re, subprocess, sys
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+              message = json.load(f)["head_commit"]["message"].lower()
+          module = "qa.naver_web_shadow" if "[naver-web-body]" in message else "naver_web"
+          args = ["/usr/bin/time", "-v", sys.executable, "-u", "-m", module, "--fingerprints"]
+          days = re.findall(r"\[naver-web-day=([^\]]*)\]", message)
+          if "[naver-web-day" in message:
+              if len(days) != 1 or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", days[0]):
+                  raise SystemExit("Expected one YYYY-MM-DD day")
+              args += ["--day", date.fromisoformat(days[0]).isoformat()]
+          raise SystemExit(subprocess.call(args))

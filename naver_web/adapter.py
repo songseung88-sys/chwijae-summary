@@ -33,15 +33,24 @@ def labeled_time(soup, url):
         selector = ".article-dateline .inputDate"
         pattern = r"(?:입력\s*)?(\d{4}\.\d\d\.\d\d)\.?\s+(\d\d:\d\d(?::\d\d)?)(?=\s|$)"
     else:
-        return None
+        # Metadata-poor domestic CMS pages. Only use an explicitly labelled
+        # publication clock inside a news header, never the first date on the page.
+        selector = (".article-head .info-text, .article-head .information li, "
+                    ".article-view-header .info-text, .view-header .info-text, "
+                    ".article-head .info-group li, .article-header .info-group li, "
+                    "#article-view .article-info li, #article-view .info-text, "
+                    "article header time[itemprop=datePublished]")
+        pattern = (r"(?:기사\s*|최초\s*)?(?:입력|승인|등록)(?:일시|일)?\s*[:：]?\s*"
+                   r"(\d{4}[.-]\d\d[.-]\d\d)\.?\s+(\d\d:\d\d(?::\d\d)?)(?=\s|$)")
+    clocks = set()
     for tag in soup.select(selector):
         match = re.match(pattern, tag.get_text(" ", strip=True))
         if match:
             day, clock = match.groups()
             value = day.replace(".", "-") + " " + clock
             if timestamp(value):
-                return value
-    return None
+                clocks.add(value)
+    return clocks.pop() if len(clocks) == 1 else None
 
 
 def links(group):
