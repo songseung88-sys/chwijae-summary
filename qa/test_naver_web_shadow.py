@@ -1,9 +1,15 @@
 """Isolated public-page fixtures and production collector handoff."""
+from contextlib import redirect_stdout
+import io
+import os
 import unittest
 from unittest.mock import Mock, patch
 
 from requests import Request, RequestException, Response
+from classifier import main as classifier
 from qa.naver_web_shadow import PublicSession, news1_dateline, verify
+from qa.test_collector_run_reliability import Document, FakeDB
+from qa.test_target_phrase_expansion import load_targets
 from qa.test_naver_web import Q, QUERIES, CARD, DAY
 from naver_web.core import run_day, SearchError
 
@@ -34,13 +40,49 @@ class HandoffTests(unittest.TestCase):
             r = response(url, html)
             session.observe(r)
             return r
-        with patch.object(PublicSession, "get", get), patch("qa.naver_web_shadow.time.sleep"):
+        memory = FakeDB()
+        with patch.object(PublicSession, "get", get), patch("qa.naver_web_shadow.time.sleep"), \
+                patch("qa.naver_web_shadow.FakeDB", return_value=memory):
             result = verify(self.report, self.groups, DAY)
         self.assertEqual(result["accepted"], 1)
         self.assertEqual(result["clock_sources"], {"naver": 1})
         self.assertEqual(result["reporters_found"], 1)
         self.assertEqual(result["phrase_totals"], [1, 1, 1, 1, 1, 1])
         self.assertEqual(result["by_source"], {"NAVER_FALLBACK": 1})
+        stored, = (d.data for d in memory.docs.values() if d.exists)
+        self.assertEqual(stored["api_pubdate"], "2026-12-26T10:20:00+09:00")
+        self.assertIn("취재를 종합하면", stored["body_text_private"])
+        self.assertNotEqual(classifier.article_input_hash(stored),
+                            classifier.article_input_hash(dict(stored, body_text_private="")))
+        archive = load_targets("archive/main.py", {"phrase_counts"})
+        self.assertEqual(archive["phrase_counts"](stored), stored["phrase_counts"])
+        api = load_targets("api/main.py", {"target_counts_for_article"})
+        self.assertEqual(api["target_counts_for_article"](stored), stored["phrase_counts"])
+
+    def test_three_classifier_passes_for_more_than_two_hundred(self):
+        # Run real selection and status updates on synthetic articles only.
+        docs = [Document(dict(status="accepted", title_resolved="기사", body_text_private="시험"))
+                for _ in range(210)] + [Document(dict(status="rejected"))]
+        for doc in docs:
+            doc.reference = doc
+        db = Mock()
+        query = db.collection.return_value.order_by.return_value
+        query.limit.side_effect = lambda limit: Mock(stream=lambda: docs[:limit])
+        model = dict(primary="사회", secondary="교육", tertiary="없음", tags=[],
+                     confidence=0.8, reason_short="시험")
+        counts = []
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture", "CLASSIFY_LIMIT": "100",
+                                     "CLASSIFY_FORCE": "false"}, clear=True), \
+                patch.object(classifier.firestore, "Client", return_value=db), \
+                patch.object(classifier, "call_openai", return_value=(model, "mock", {})), \
+                patch("requests.sessions.Session.send", side_effect=AssertionError("No network")), \
+                redirect_stdout(io.StringIO()):
+            for _ in range(3):
+                classifier.main()
+                counts.append(sum(d.data.get("taxonomy_version") == classifier.TAXONOMY_VERSION
+                                  for d in docs))
+        self.assertEqual(counts, [100, 200, 210])
+        self.assertFalse(docs[-1].writes)
 
     def test_access_restriction_stops_before_replay(self):
         def get(session, url, **_):

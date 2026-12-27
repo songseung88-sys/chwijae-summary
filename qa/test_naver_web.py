@@ -176,6 +176,26 @@ class AdapterTests(TestCase):
 
 
 class PrivateComparisonTests(TestCase):
+    def test_verified_coverage_preserves_approved_and_union_indices(self):
+        from naver_web.compare import compare_verification
+        approved = [fingerprints(U+str(i)) for i in range(3)]
+        web = [approved[2], fingerprints(U+"6"), approved[1], approved[0]]
+        result = dict(state="needs_review", processed=3, accepted=2, rejected=1,
+                      rejected_indices=[3], pending={"unverified_time": 1}, pending_indices=[0])
+        view = compare_verification(approved, web, result)
+        self.assertEqual(view["common"], 1)
+        self.assertEqual(view["recovery_pct"], 33.33)
+        self.assertEqual(view["pending_approved_indices"], [2])
+        self.assertEqual(view["rejected_approved_indices"], [0])
+        self.assertEqual(view["extra_indices"], [1])
+        self.assertIsNone(compare_verification([], web, result)["recovery_pct"])
+        self.assertIsNone(compare_verification(approved, web, None))
+        self.assertIsNone(compare_verification(approved, web, {"state": "incomplete"})["recovery_pct"])
+        for invalid in (dict(pending_indices=[3]), dict(pending_indices=[4]), dict(accepted=4),
+                        dict(rejected_indices=[]), dict(state="complete")):
+            with self.assertRaises(ValueError):
+                compare_verification(approved, web, dict(result, **invalid))
+
     def test_prefixed_log_read_and_sanity_checks(self):
         from naver_web.compare import audit
         from io import StringIO
@@ -187,6 +207,11 @@ class PrivateComparisonTests(TestCase):
         csv = ("날짜,기사 시각,기사 원문 링크,네이버 뉴스 링크\n"
                f"{DAY},{DAY}T07:20:00+09:00,{U},\n")
         self.assertEqual(audit(log, StringIO(csv), 1)["union"]["common"], 1)
+        self.assertIsNone(audit(log, StringIO(csv), 1)["body"])
+        verified = ['SHADOW {"state":"complete","pending":{},"processed":1,"accepted":1,"rejected":0}']
+        self.assertEqual(audit(log + verified, StringIO(csv), 1)["body"]["common"], 1)
+        with self.assertRaises(ValueError):
+            audit(log + verified + verified, StringIO(csv), 1)
         with self.assertRaises(ValueError):
             audit(log[1:], StringIO(csv), 1)
         with self.assertRaises(ValueError):

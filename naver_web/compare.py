@@ -6,11 +6,12 @@ import re
 from datetime import date
 
 from .adapter import timestamp
-from .core import compare, fingerprints
+from .core import compare, fingerprints, matched_indices
 
 
-def read_log(lines):
+def read_pilot(lines):
     summary = None
+    shadow = None
     keys = dict(latest=[], union=[])
     for line in lines:
         # Plain stdout, or the UTC prefix from the GitHub job log.
@@ -22,6 +23,10 @@ def read_log(lines):
         elif line.startswith("KEYS "):
             _, label, payload = line.split(" ", 2)
             keys[label].extend(json.loads(payload))
+        elif line.startswith("SHADOW "):
+            if shadow is not None:
+                raise ValueError("Expected one verification result")
+            shadow = json.loads(line[7:])
     if (not summary or summary.get("state") != "complete" or summary.get("completed") != 20
             or summary.get("failed") != 0 or summary.get("skipped") != 0):
         raise ValueError("Incomplete search day")
@@ -31,11 +36,51 @@ def read_log(lines):
         if any(not row or not all(re.fullmatch("[un]:[a-f0-9]{32}", x) for x in row)
                for row in rows):
             raise ValueError("Invalid fingerprint")
-    return date.fromisoformat(summary["day"]), keys
+    return date.fromisoformat(summary["day"]), keys, shadow
+
+
+def compare_verification(approved, union, result):
+    """Compare only accepted bodies. Indexes always refer to the unfiltered lists."""
+    if result is None:
+        return None
+    state = result.get("state")
+    if state == "incomplete":
+        return {"state": state, "recovery_pct": None}
+    if state not in ("complete", "needs_review"):
+        raise ValueError("Unknown verification state")
+
+    def indices(label):
+        raw = result.get(label + "_indices", [])
+        if (not isinstance(raw, list) or
+                any(type(i) is not int or not 0 <= i < len(union) for i in raw) or
+                len(raw) != len(set(raw))):
+            raise ValueError("Invalid verification index")
+        return set(raw)
+
+    pending, rejected = indices("pending"), indices("rejected")
+    if (len(pending) != sum(result["pending"].values())
+            or len(rejected) != result["rejected"] or pending & rejected
+            or len(union) != len(pending) + result["processed"]
+            or result["processed"] != result["accepted"] + result["rejected"]
+            or (state == "complete") != (not pending and not rejected)):
+        raise ValueError("Inconsistent verification counts")
+    eligible = set(range(len(union))) - pending - rejected
+    links = matched_indices(approved, union)
+    found = {links[i] for i in eligible if i in links}
+    common = len(found)
+    n = len(approved)
+    return dict(state=state, accepted=len(eligible), common=common,
+                pending=len(pending), rejected=len(rejected),
+                approved_only=n-common, web_only=len(eligible)-common,
+                recovery_pct=round(100 * common / n, 2) if n else None,
+                missing_indices=sorted(set(range(n)) - found),
+                extra_indices=sorted(eligible - links.keys()),
+                pending_approved_indices=sorted(links[i] for i in pending if i in links),
+                rejected_approved_indices=sorted(links[i] for i in rejected if i in links))
 
 
 def audit(log, reference, count):
-    day, keys = read_log(log)
+    day, keys, shadow = read_pilot(log)
     rows = csv.DictReader(reference)
     columns = {"날짜", "기사 시각", "기사 원문 링크", "네이버 뉴스 링크"}
     if not columns.issubset(rows.fieldnames or []):
@@ -50,7 +95,8 @@ def audit(log, reference, count):
         approved.append(fingerprints(row["기사 원문 링크"], row["네이버 뉴스 링크"]))
     if len(approved) != count:
         raise ValueError("Check the approved daily count and reference day")
-    return {"day": str(day), **{label: compare(approved, items) for label, items in keys.items()}}
+    return {"day": str(day), **{label: compare(approved, items) for label, items in keys.items()},
+            "body": compare_verification(approved, keys["union"], shadow)}
 
 
 if __name__ == "__main__":
