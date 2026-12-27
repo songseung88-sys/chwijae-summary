@@ -233,6 +233,7 @@ def replay(candidates, day, originals, copies):
                 rejected=len(docs)-len(accepted),
                 rejected_indices=sorted(i for i, d in by_index.items() if d["status"] != "accepted"),
                 reporters_found=sum(bool(d["reporters_resolved"]) for d in accepted),
+                reporter_sources=dict(Counter(d["reporter_source"] for d in accepted)),
                 missing_reporter_indices=sorted(i for i, d in by_index.items()
                                                 if d["status"] == "accepted" and not d["reporters_resolved"]),
                 by_source=dict(Counter(d["final_source"] for d in docs)),
@@ -332,7 +333,8 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                   fallback_reasons=dict(Counter(diagnostics[i][1][0] for i in paths
                                                 if paths[i] == "publisher_fallback")),
                   diagnostics={i: diagnostics[i] for i in flagged},
-                  clock_sources=dict(Counter(c["time_source"] for c in candidates)),
+                  clock_sources=dict(Counter(c["time_source"] for c in candidates
+                                             if c["observation_index"] in accepted)),
                   seconds=round(time.monotonic()-started, 2))
     return result
 

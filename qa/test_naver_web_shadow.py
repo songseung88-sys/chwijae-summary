@@ -177,6 +177,33 @@ class HandoffTests(unittest.TestCase):
         self.assertFalse(news1_dateline("본문 인용 " + line, url))
         self.assertFalse(news1_dateline("(서울=뉴스1) 공동 취재팀 기자 = 기사", url))
 
+    def test_portal_rendering_obeys_restrictions_and_article_identity(self):
+        url = "https://n.news.naver.com/article/123/00001"
+        for destination, code, blocked in (
+                ("https://nid.naver.com/login", 200, True), (url, 429, True),
+                (url.replace("00001", "00002"), 200, False)):
+            with self.subTest(code=code, destination=destination), PublicSession() as session:
+                session.browser = Mock()
+                page = session.browser.new_page.return_value
+                page.url = destination
+                page.goto.return_value.status = code
+                with self.assertRaises(RequestException):
+                    session.rendered_response(url, "n.news.naver.com")
+                self.assertEqual(session.blocked, blocked)
+                page.content.assert_not_called()
+                page.close.assert_called_once()
+
+    def test_korean_clocks_require_original_input_and_valid_time(self):
+        from naver_web.adapter import header_clock
+        for raw, expected in (
+                ("최초 입력 2026. 1. 2. 오전 12:01", "2026-01-02 00:01"),
+                ("입력일시 2026년 12월 23일 (수) 오후 1:01:30 수정 14:00", "2026-12-23 13:01:30"),
+                ("입력 2026.12.23. 오후 12:01", "2026-12-23 12:01"),
+                ("입력 2026.12.23. 오후 14:01", None), ("입력 2026.02.30 10:00", None),
+                ("입력 2026.12.23 24:01", None), ("입력 2026.12.23", None),
+                ("수정 2026.12.23 18:00", None), ("입력 1시간 전", None)):
+            self.assertEqual(header_clock(raw, "입력"), expected, raw)
+
     def test_no_retries_after_publisher_restriction(self):
         url = "https://www.example.org/story"
         with PublicSession() as session, patch("socket.getaddrinfo") as dns:
@@ -205,6 +232,10 @@ class HandoffTests(unittest.TestCase):
             ("kyeonggi.com", '<div class="article_tit_wrap"><div class="article_date">승인 <span>2026-12-23 20:38</span></div></div>', "20:38"),
             ("yonhapnewstv.co.kr", '<div id="articleHeader"><div class="reporter-info"><span>입력 2026-12-23 07:23</span></div></div>', "07:23"),
             ("biz.chosun.com", '<div class="article-dateline"><span class="inputDate">입력 2026.12.23. 06:00</span></div>', "06:00"),
+            ("mdilbo.com", '<div class="article_head"><span class="info_view"><span class="txt_info">입력 2026. 12. 23. 10:21</span></span></div>', "10:21"),
+            ("worklaw.co.kr", '<ul class="view_wrap"><li><p>등록 : 2026-12-23 10:11 <span>수정 2026-12-27 09:00</span></p></li></ul>', "10:11"),
+            ("nongmin.com", '<div class="view_cont"><div class="view_data"><div class="inr">입력 2026-12-23 05:35</div></div></div>', "05:35"),
+            ("newstomato.com", '<div class="rn_sti_case"><div class="rn_sdate">2026-12-23 00:00:00</div></div>', "00:00:00"),
         ]
         for host, html, clock in samples:
             with self.subTest(host=host), PublicSession() as session:
@@ -217,6 +248,10 @@ class HandoffTests(unittest.TestCase):
             ("https://www.kyeonggi.com/1", '<div id="article_wrap"><div class="report_box"><div class="profile_tit"><div>홍길동 기자 foo@example.org</div></div></div></div>', "홍길동"),
             ("https://n.news.naver.com/article/123/00012", '<div class="media_end_head_info_journalist"><em class="media_end_head_journalist_name">홍길동 기자</em><em class="media_end_head_journalist_name">김한글 기자</em></div>', "홍길동, 김한글"),
             ("https://www.greened.kr/1", '<p class="auto-martop-20">홍길동 기자 test@example.org</p>', ""),
+            ("https://www.mdilbo.com/1", '<div class="article_head"><span class="info_view"><strong><a>홍길동 기자</a></strong></span></div>', "홍길동"),
+            ("https://dailymedi.com/1", '<div class="addr"><div>김한글 (test@dailymedi.com)</div></div>', "김한글"),
+            ("https://dailymedi.com/1", '<div class="addr"><div>편집국 test@dailymedi.com</div></div>', ""),
+            ("https://dailymedi.com/1", '<p>홍길동 test@dailymedi.com</p>', ""),
         ):
             with self.subTest(url=url), PublicSession() as session:
                 session.observe(response(url, html))
@@ -293,8 +328,9 @@ class PublisherFallbackTests(unittest.TestCase):
 
     def test_portal_only_card_honors_explicit_publisher_link_without_repeating_portal(self):
         link = '<a class="media_end_head_origin_link" href="https://example.org/story">기사원문</a>'
-        seen, result, _ = self.check(link, self.original(), dict(CARD, original_url=CARD["naver_url"]))
+        seen, result, doc = self.check(link, self.original(), dict(CARD, original_url=CARD["naver_url"]))
         self.assertEqual(seen, [CARD["naver_url"], "https://example.org/story"])
+        self.assertEqual(doc["original_url"], "https://example.org/story")
         self.assertEqual(result["body_sources"], {"publisher_fallback": 1})
         seen, result, _ = self.check(self.STAMP, "", dict(CARD, original_url=CARD["naver_url"]))
         self.assertEqual(seen, [CARD["naver_url"]])

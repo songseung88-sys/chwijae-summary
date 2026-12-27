@@ -122,6 +122,25 @@ class RollingTests(TestCase):
         self.assertFalse(old["byline"])
         self.assertIn('"publisher_fallback":1', log)
 
+    def test_old_clock_and_reporter_cache_get_one_retry_without_deleting_a_good_body(self):
+        def previous(*args, **kw):
+            return dict(processed=2, accepted=2, pending_reasons={0: "outside_day"},
+                        rejected_indices=[], missing_reporter_indices=[1])
+        discover = lambda d: discovery(d, 1, 2, 3)
+        self.tick(NOW, discover, previous)
+        data = read_state(self.path)
+        entry = data["days"][str(NOW.date())]
+        del entry["last"]["checks"]
+        for row in entry["rows"]:
+            row.pop("body_path", None)
+        self.path.write_text(json.dumps(data))
+        check = Mock(side_effect=accepted)
+        self.tick(NOW, discover, check)
+        self.tick(NOW, discover, check)
+        self.assertEqual(check.call_count, 1)
+        self.assertEqual(check.call_args.kwargs["selected"], [0, 1])
+        self.assertTrue(all(r["byline"] for r in read_state(self.path)["days"][str(NOW.date())]["rows"]))
+
     def test_midnight_rollover_empty_prior_and_cache_validation(self):
         now = datetime(2027, 1, 1, 0, 53, tzinfo=KST)
         self.assertEqual(list(map(str, target_days(now, blank()))), ["2026-12-31", "2027-01-01"])

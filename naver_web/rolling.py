@@ -66,6 +66,9 @@ def merge(entry, report, groups, day, now, verify, restricted, deadline):
             or signature(groups) != report.get("union_keys")):
         raise SearchError("incomplete_batch")
     entry = deepcopy(entry or dict(rows=[], slots=[], closed=False))
+    # Legacy cache rows can include a recoverable NAVER read error recorded
+    # as publisher_restricted. Recheck the public copy, never lift a host block.
+    legacy = "checks" not in entry.get("last", {})
     rows = entry["rows"]
     prior = [r["keys"] for r in rows]
     current = report["union_keys"]
@@ -79,8 +82,8 @@ def merge(entry, report, groups, day, now, verify, restricted, deadline):
             rows.append(dict(keys=keys, status="deferred", attempts=0, latest=False,
                              day_keys=[], byline=False))
         row = rows[mapping[j]]
-        new_copy = (any(k.startswith("n:") for k in keys)
-                    and not any(k.startswith("n:") for k in row["keys"]))
+        has_copy = any(k.startswith("n:") for k in keys)
+        new_copy = has_copy and not any(k.startswith("n:") for k in row["keys"])
         row["keys"] = sorted(set(row["keys"]) | set(keys))
         if not close:
             row["day_keys"] = row["keys"].copy()
@@ -91,9 +94,11 @@ def merge(entry, report, groups, day, now, verify, restricted, deadline):
                 retry.append(j)
                 enrich.add(j)
             continue
+        retry_legacy = legacy and (row["status"] in ("outside_day", "unverified_time") or
+                                   (row["status"] == "publisher_restricted" and has_copy))
         if not row["attempts"]:
             selected.append(j)
-        elif row["attempts"] < 2 and (new_copy or
+        elif row["attempts"] < 2 and (new_copy or retry_legacy or
                 (close and row["status"] not in ("publisher_restricted", "outside_day"))):
             retry.append(j)
     selected.extend(retry)
@@ -105,7 +110,7 @@ def merge(entry, report, groups, day, now, verify, restricted, deadline):
         confirmed = set(selected) - set(pending) - rejected
         paths = result.get("body_paths", {})
         checks = {k: result[k] for k in ("publisher_checks", "naver_checks", "fallback_reasons",
-                                          "clock_sources") if k in result}
+                                          "clock_sources", "reporter_sources") if k in result}
         if (not set(pending).issubset(selected) or not rejected.issubset(selected)
                 or set(pending) & rejected or not missing.issubset(confirmed)
                 or len(confirmed) != result["accepted"]
