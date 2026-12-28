@@ -6,6 +6,7 @@ and Firestore; link to the publisher for publication, not republishing.
 """
 import argparse
 import collections
+import hashlib
 import json
 import os
 import re
@@ -100,6 +101,8 @@ def basename(article):
 
 PUBLISHER_DISPLAY_BY_DOMAIN={
     "kgnews.co.kr": "경기신문",
+    "tvdaily.co.kr": "티브이데일리",
+    "kwangju.co.kr": "광주일보",
     "tvchosun.com": "TV조선",
     "ilyosisa.co.kr": "일요시사",
     "hankookilbo.com": "한국일보",
@@ -386,7 +389,7 @@ def repair_counts_nondecreasing(old, new):
                for k, v in (old or {}).items())
 
 
-def plan_historical_body_repair(article, target, result):
+def plan_historical_body_repair(article, target, result, *, reviewed=False):
     """Pure planner: identity, exact known titles, saved length and content
     overlap must all pass. Archive-only repairs never touch analysis fields.
     """
@@ -410,8 +413,11 @@ def plan_historical_body_repair(article, target, result):
             or not body_quality(result)[0] or len(new) < minimum
             or len(new) < 3 * old_len):
         return None, "SOURCE_NOT_VERIFIED"
-    if basis == "ORIGINAL" and (result.get("status_code") != 200
-            or canonical_article_url(result.get("final_url")) != canonical_article_url(original)):
+    final = result.get("final_url") or ""
+    same_url = canonical_article_url(final) == canonical_article_url(original)
+    if reviewed:
+        same_url = final == original or (original.startswith("http://") and final == "https://" + original[7:])
+    if basis == "ORIGINAL" and (result.get("status_code") != 200 or not same_url):
         return None, "SOURCE_URL_MISMATCH"
     if not repair_old_content_present(old_archive, new):
         return None, "ARCHIVE_CONTENT_NOT_CONTAINED"
@@ -460,6 +466,70 @@ def plan_historical_body_repair(article, target, result):
     return changes, "VERIFIED"
 
 
+def reviewed_short_target(aid, day, article):
+    """Opt-in only. Never take fetch URLs or titles from command arguments."""
+    url = article.get("original_url") or ""
+    old = article.get("archive_body_text") or ""
+    title = article.get("title_resolved") or article.get("api_title") or ""
+    stamp = norm_time(article.get("api_pubdate"))
+    if (not re.fullmatch(
+            r"https?://(?:www\.datanews\.co\.kr/news/article\.html\?no=[0-9]+"
+            r"|www\.(?:metroseoul|asiatime)\.co\.kr/article/[0-9]+"
+            r"|digitalchosun\.dizzo\.com/site/data/html_dir/[0-9]{4}/[0-9]{2}/[0-9]{2}/[0-9]+\.html)", url)
+            or parser.doc_id(url) != aid or not stamp or str(stamp.date()) != day
+            or not title or article.get("naver_url") or article.get("status") != "accepted"
+            or article.get("content_basis") != "ORIGINAL" or article.get("archive_body_source") != "원문"
+            or article.get("archive_body_status") != "수집 성공" or not 140 <= len(old) < 300
+            or len(old.splitlines()) != 1 or old != article.get("body_text_private")):
+        return None
+    return (day, url, "", len(old), title, title, 700, "ORIGINAL")
+
+
+def reviewed_short_plan(article, target, result, expected):
+    """Bind approval to the exact old paragraph and reviewed full text."""
+    old = article["archive_body_text"]
+    new = (result.get("body") or "").strip()
+    counts = parser.target_phrase_counts(new)
+    if (old not in new.splitlines() or len(new.splitlines()) < 3
+            or target[4] != result.get("title") or parser.target_phrase_counts(old) != counts
+            or article.get("phrase_counts") != counts or article.get("phrase_count") != sum(counts.values())):
+        return None, "REVIEW_TEXT_OR_COUNTS_CHANGED"
+    digest = hashlib.sha256("\n".join((target[0],target[1],target[4],old,new)).encode()).hexdigest()
+    if expected and digest != expected:
+        return None, "REVIEW_FINGERPRINT_CHANGED"
+    changes, reason = plan_historical_body_repair(article, target, result, reviewed=True)
+    if not changes:
+        return None, reason
+    changes["archive_body_provenance"] = "reviewed_single_paragraph_repair"
+    changes["reviewed_short_previous"] = changes.pop(HISTORICAL_REPAIR_BACKUP)
+    changes["reviewed_short_repair"] = dict(changes.pop(HISTORICAL_REPAIR_MARKER), fingerprint=digest)
+    return changes, reason
+
+
+def reviewed_short_requests(entries, apply):
+    requests = {}
+    for entry in entries:
+        match = re.fullmatch(r"([0-9a-f]{32}):([0-9]{4}-[0-9]{2}-[0-9]{2})(?::([0-9a-f]{64}))?", entry)
+        if not match or match[1] in requests or (apply and not match[3]):
+            raise ValueError("Expected a unique ID:YYYY-MM-DD and a dry-run digest for apply")
+        requests[match[1]] = (date.fromisoformat(match[2]).isoformat(),match[3])
+    return requests
+
+
+def reviewed_sheet_matches(row, aid, day, article):
+    cells = list(row) + [""] * 33
+    previous = article.get("reviewed_short_previous") or {}
+    current = article.get("archive_body_text") or ""
+    return (cells[0] == cells[26] == aid and cells[1] == day
+            and cells[6] == (article.get("title_resolved") or article.get("api_title"))
+            and cells[16] == "ORIGINAL" and cells[18] == article.get("original_url") and not cells[19]
+            and cells[21] and cells[21] in (current, previous.get("archive_body_text"))
+            and cells[22:24] == ["원문","수집 성공"] and not any(cells[27:29])
+            and cells[7:10]+cells[29:33] == [
+                (article.get("phrase_counts") or {}).get(k) if k else article.get("phrase_count")
+                for k in (*TARGET_PHRASE_LABELS[:2],None,*TARGET_PHRASE_LABELS[2:])])
+
+
 def historical_update_fields(db, ref, snapshot, changes):
     # Never overwrite a concurrent collector update or create a missing doc.
     @firestore.transactional
@@ -472,33 +542,61 @@ def historical_update_fields(db, ref, snapshot, changes):
     return apply(db.transaction())
 
 
-def repair_historical_short_bodies(db, writer, apply):
+def repair_historical_short_bodies(db, writer, apply, reviewed=None):
     """Explicit one-off operation under archive writer lease, resumable after
     a Sheets failure. Do not touch normal full/log heartbeats or other dates.
     """
+    # --reviewed-short ID:YYYY-MM-DD prints a fingerprint on dry-run.
+    # Add :FINGERPRINT to each entry on apply. Never include legacy targets.
+    selected = reviewed_short_requests(reviewed or [], apply)
+    targets = selected if reviewed is not None else HISTORICAL_BODY_TARGETS
+    marker = "reviewed_short_repair" if selected else HISTORICAL_REPAIR_MARKER
+    backup = "reviewed_short_previous" if selected else HISTORICAL_REPAIR_BACKUP
     keys = writer.keys(["기사 목록","일별 통계","언론사별","무주체형 표현"])
     article_keys = keys["기사 목록"]
     planned = {}
     repaired = {}
-    for aid, target in HISTORICAL_BODY_TARGETS.items():
+    for aid, target in targets.items():
         ref = db.collection("articles").document(aid)
         snap = ref.get()
         if not snap.exists or aid not in article_keys:
             print("HISTORICAL_REPAIR_SKIP", aid, "MISSING_DOCUMENT_OR_SHEET_ROW", flush=True)
             continue
         article = snap.to_dict() or {}
-        if article.get(HISTORICAL_REPAIR_MARKER):
+        if selected:
+            row_index = article_keys[aid] + 1
+            sheet = writer.api.values().get(spreadsheetId=writer.id,
+                range=f"'기사 목록'!A{row_index}:AG{row_index}",valueRenderOption="UNFORMATTED_VALUE").execute()
+            row = (sheet.get("values") or [[]])[0]
+            if not reviewed_sheet_matches(row, aid, target[0], article):
+                print("HISTORICAL_REPAIR_SKIP",aid,"SHEET_CONTENT_MISMATCH",flush=True)
+                continue
+        if article.get(marker):
+            if selected and (not article.get(backup) or (apply and article[marker].get("fingerprint") != target[1])):
+                print("HISTORICAL_REPAIR_SKIP",aid,"PRIOR_REPAIR_MISMATCH",flush=True)
+                continue
             repaired[aid] = article
             print("HISTORICAL_REPAIR_ALREADY_APPLIED", aid, flush=True)
             continue
+        if selected:
+            target = reviewed_short_target(aid, target[0], article)
+            if not target or article.get(backup):
+                print("HISTORICAL_REPAIR_SKIP",aid,"INELIGIBLE_FOR_REVIEW",flush=True)
+                continue
         source = target[2] if target[7] == "NAVER" else target[1]
         result = parser.parse_naver(source) if target[7] == "NAVER" else parser.parse_original(source)
-        changes, reason = plan_historical_body_repair(article,target,result)
+        if selected:
+            changes, reason = reviewed_short_plan(article,target,result,selected[aid][1])
+        else:
+            changes, reason = plan_historical_body_repair(article,target,result)
         if not changes:
             print("HISTORICAL_REPAIR_SKIP", aid, reason, flush=True)
             continue
         planned[aid] = (ref,snap,article,changes)
-        print("HISTORICAL_REPAIR_PLAN", aid, json.dumps(changes[HISTORICAL_REPAIR_MARKER],ensure_ascii=False), flush=True)
+        details = changes[marker]
+        if selected:
+            details = {key:details[key] for key in ("old_archive_chars","new_chars","fingerprint")}
+        print("HISTORICAL_REPAIR_PLAN", aid, json.dumps(details,ensure_ascii=False), flush=True)
     if not apply:
         print("HISTORICAL_REPAIR_DRY_RUN",len(planned),"already_applied",len(repaired),flush=True)
         return
@@ -508,7 +606,7 @@ def repair_historical_short_bodies(db, writer, apply):
     if not pending:
         print("HISTORICAL_REPAIR_NO_VERIFIED_TARGETS",flush=True)
         return
-    dates = {date.fromisoformat(HISTORICAL_BODY_TARGETS[i][0]) for i in pending}
+    dates = {date.fromisoformat(targets[i][0]) for i in pending}
     raw = scan_articles(db,dates)
     raw_by_id = {a["id"]:a for a in raw}
     aliases_doc = db.collection("site_config").document("publisher_aliases").get()
@@ -516,7 +614,7 @@ def repair_historical_short_bodies(db, writer, apply):
     daily_counts = collections.Counter(a["_date"] for a in raw)
     publisher_counts = collections.Counter((a["_date"],basename(a)) for a in raw)
     for aid in list(pending):
-        day = HISTORICAL_BODY_TARGETS[aid][0]
+        day = targets[aid][0]
         a = raw_by_id.get(aid)
         if a is None or day not in keys["일별 통계"] or day+"|"+basename(a) not in keys["언론사별"]:
             print("HISTORICAL_REPAIR_SKIP",aid,"AGGREGATE_IDENTITY_MISSING",flush=True)
@@ -548,14 +646,14 @@ def repair_historical_short_bodies(db, writer, apply):
         raw_by_id[aid].update(a)
     now = datetime.now(KST).isoformat()
     rows,_ = collect_rows(raw,aliases,now,0,read_only_bodies=True)
-    changed = {i:a for i,a in repaired.items() if a[HISTORICAL_REPAIR_MARKER]["analysis_changed"]}
-    changed_days = {HISTORICAL_BODY_TARGETS[i][0] for i in changed}
-    changed_publishers = {HISTORICAL_BODY_TARGETS[i][0]+"|"+basename(a) for i,a in changed.items()}
+    changed = {i:a for i,a in repaired.items() if a[marker]["analysis_changed"]}
+    changed_days = {targets[i][0] for i in changed}
+    changed_publishers = {targets[i][0]+"|"+basename(a) for i,a in changed.items()}
     # Only expression terms whose counts changed are rewritten/inserted.
     changed_terms = set()
     for aid,a in changed.items():
-        day = HISTORICAL_BODY_TARGETS[aid][0]
-        before = a[HISTORICAL_REPAIR_BACKUP]
+        day = targets[aid][0]
+        before = a[backup]
         for field,version in [("secondary_expressions","paper-table3-v2"),("subjectless_candidate_counts",CANDIDATE_VERSION)]:
             old = before.get(field) or {}
             new = a.get(field) or {}
@@ -1049,10 +1147,12 @@ def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--mode",choices=["full","logs","repair-short"],default="full")
     ap.add_argument("--repair-apply",action="store_true")
+    ap.add_argument("--reviewed-short",action="append",metavar="ID:DATE[:DIGEST]",
+                    help="Only the named single-paragraph originals, repeat once per article. Apply requires a dry-run digest.")
     ap.add_argument("--days",type=int,default=7)
     args=ap.parse_args()
-    if args.repair_apply and args.mode!="repair-short":
-        ap.error("--repair-apply requires --mode repair-short")
+    if (args.repair_apply or args.reviewed_short) and args.mode!="repair-short":
+        ap.error("--repair-apply and --reviewed-short require --mode repair-short")
     now=datetime.now(KST)
     dates={now.date()-timedelta(days=i) for i in range(max(1,min(args.days,90)))}
     global DB
@@ -1060,7 +1160,7 @@ def main():
     now_iso=now.isoformat()
     writer=SheetWriter(SHEET_ID)
     if args.mode=="repair-short":
-        repair_historical_short_bodies(DB,writer,args.repair_apply)
+        repair_historical_short_bodies(DB,writer,args.repair_apply,args.reviewed_short)
         return
     run_rows=collect_run_rows(scan_runs(DB,args.mode,dates),now_iso)
     pending_refs=include_pending_feedback(DB,run_rows)

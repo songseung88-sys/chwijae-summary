@@ -80,8 +80,33 @@ class CanonicalArticleIdentity(unittest.TestCase):
     def test_collector_dedups_before_fetch_and_ids(self):
         src=(ROOT/"collector/main.py").read_text()
         self.assertIn('key = canonical_article_url(original_url or item.get("link", ""))',src)
-        self.assertIn('key = canonical_article_url(item.get("original_url") or item.get("naver_url"))',src)
+        self.assertIn('key = canonical_article_url(source, intake=True)',src)
+        self.assertIn('doc_id(item.get("_intake_key") or original_url)',src)
         self.assertIn('hashlib.sha256(canonical_article_url(url).encode("utf-8"))',src)
+
+    def test_intake_aliases_do_not_rekey_history(self):
+        for a,b in [
+            ("http://www.jmbc.co.kr/news/view_breakingnews/123", "http://www.jmbc.co.kr/news/view/123"),
+            ("http://sateconomy.co.kr/news/view/123","https://sateconomy.co.kr/news/view/123"),
+            ("https://www.seoul.co.kr/news/society/health-medical/2026/01/11/20260111000123?ref=x",
+             "https://www.seoul.co.kr/news/society/2026/01/11/20260111000123?ref=x"),
+            ("http://mbn.mk.co.kr/pages/news/newsView.php?category=mbn00006&news_seq_no=123&ref=x",
+             "http://mbn.mk.co.kr/pages/news/newsView.php?category=mbn00009&news_seq_no=123&ref=x"),
+        ]:
+            with self.subTest(url=a):
+                key=lambda x:collector.canonical_article_url(x,intake=True)
+                self.assertEqual(key(a),key(b))
+                self.assertEqual(key(key(a)),key(a))
+                self.assertNotEqual(key(a),key(b.replace("123","124")))
+                self.assertNotEqual(key(a),key(b+("&" if "?" in b else "?")+"edition=2"))
+                self.assertEqual(len(collector.unique_articles([{"original_url":a},{"original_url":b}])),2)
+                lookalike=a.replace(".kr/",".kr.example/")
+                self.assertEqual(key(lookalike),lookalike)
+
+    def test_ambiguous_mbn_ids_are_preserved(self):
+        for tail in ("","&news_seq_no=x","&news_seq_no=1&news_seq_no=2","&news_seq_no=1&category=two"):
+            url="http://mbn.mk.co.kr/pages/news/newsView.php?category=mbn00001"+tail
+            self.assertEqual(collector.canonical_article_url(url,intake=True),url)
 
     def test_dashboard_and_archive_dedup_before_totals(self):
         api_src=(ROOT/"api/main.py").read_text()

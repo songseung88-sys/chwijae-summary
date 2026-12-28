@@ -130,6 +130,8 @@ PUBLISHER_BY_HOST = {
     "nocutnews.co.kr": "노컷뉴스",
     "etoday.co.kr": "이투데이",
     "kgnews.co.kr": "경기신문",
+    "tvdaily.co.kr": "티브이데일리",
+    "kwangju.co.kr": "광주일보",
     "tvchosun.com": "TV조선",
     "ilyosisa.co.kr": "일요시사",
     "hankookilbo.com": "한국일보",
@@ -425,6 +427,81 @@ def valid_body_container(node):
                  flags=re.I):
         return False
     return True
+
+
+# These templates can nest <html>/<body>, or split a story over multiple
+# li.par sections. A phrase's closest P/DIV is only one paragraph. Read
+# *all* editorial blocks in document order, never the surrounding page.
+EDITORIAL_BLOCKS = {
+    "digitalchosun.dizzo.com": "#article > ul > li.par > .cont_body",
+    "dizzotv.com": "#article > ul > li.par",
+    "datanews.co.kr": "#news_body_area",
+    "metroseoul.co.kr": ".article-txt-contents",
+    "asiatime.co.kr": "#articleContent",
+}
+
+
+def editorial_paragraphs(soup, host):
+    """None delegates to the generic parser. [] means no verified copy."""
+    host = host.lower().removeprefix("www.")
+    selector = EDITORIAL_BLOCKS.get(host)
+    # On this template the P tags contain a photo caption and the actual
+    # report is a BR-separated sibling. Other Newsis templates are unchanged.
+    if host == "newsis.com" and soup.select_one(".viewer > article .thumCont"):
+        selector = ".viewer > article"
+    if not selector:
+        return None
+    paragraphs = []
+    for block in soup.select(selector):
+        if (not valid_body_container(block) or block.find_parent(["aside", "footer"])
+                or block.find_parent(attrs={"hidden": True})
+                or block.has_attr("hidden") or block.get("aria-hidden") == "true"):
+            continue
+        for extra in block.select(
+            "script, style, noscript, template, iframe, nav, aside, footer, figure, "
+            "figcaption, .imgframe, .center_img, .copyright, .reporter_m, .banner, "
+            ".article_summary_section, .m_article_ad_01, .pc_article_ad_02, "
+            ".related, .related_news, .related-articles, [hidden], [aria-hidden=true], "
+            ".thumCont, .summury, #view_ad, .__cf_email__"
+        ):
+            extra.decompose()
+        # Preserve spaces inside inline text and the boundaries of P/DIV/BR
+        # copy. A short sentence or an inline emphasis is still editorial text.
+        for br in block.find_all("br"):
+            br.replace_with("\n")
+        for element in block.find_all(["p", "div", "li", "h2", "h3", "blockquote"]):
+            element.insert_before("\n")
+            element.insert_after("\n")
+        for raw in block.get_text().splitlines():
+            line = clean_structured_fragment(raw)
+            if len(line) < 2:
+                continue
+            if host == "datanews.co.kr" and re.fullmatch(r"[가-힣]{2,5}\s*기자\s+\S+@\S+", line):
+                continue
+            if host == "newsis.com" and line.startswith("◎공감언론 뉴시스"):
+                continue
+            paragraphs.append(line)
+    return paragraphs
+
+
+def publisher_notice(soup, host):
+    """Distinguish known HTTP 200 notice pages from parser failures. No JS execution."""
+    host = host.lower().removeprefix("www.")
+    messages = {
+        "kgnews.co.kr": ("기사번호가 누락되어 있거나 잘못된 접근입니다", "PUBLISHER_INVALID_REQUEST"),
+        "bzeronews.com": ("노출대기중인 기사입니다", "PUBLICATION_PENDING"),
+        "thepowernews.co.kr": ("삭제된 기사입니다", "ARTICLE_REMOVED"),
+        "labortoday.co.kr": ("존재하지 않는 링크 입니다", "ARTICLE_LINK_NOT_FOUND"),
+    }
+    if host not in messages or soup.get_text(strip=True):
+        return ""
+    text, reason = messages[host]
+    for script in soup.find_all("script"):
+        message = re.sub(r"\\u([0-9A-Fa-f]{4})", lambda m: chr(int(m[1], 16)),
+                         str(script.string or "")[:1500])
+        if text in message:
+            return reason
+    return ""
 
 
 # Site-specific public article containers. They are checked only on their
@@ -872,6 +949,11 @@ def parse_original(url):
         if not r.encoding or r.encoding.lower() == "iso-8859-1":
             r.encoding = r.apparent_encoding or "utf-8"
         soup = BeautifulSoup(r.text, "html.parser")
+        host = (urlparse(r.url).hostname or "").lower()
+        notice = publisher_notice(soup, host)
+        if notice:
+            result["error"] = notice
+            return result
         data = news_jsonld(soup)
 
         result["title"] = clean_text(
@@ -883,7 +965,6 @@ def parse_original(url):
         publisher = data.get("publisher")
         if isinstance(publisher, dict):
             publisher = publisher.get("name")
-        host = (urlparse(r.url).hostname or "").lower()
         publisher_raw = clean_text(publisher) or meta(
             soup, "og:site_name", "application-name", "publisher"
         )
@@ -909,7 +990,9 @@ def parse_original(url):
         if result["category_original"] == result["publisher"]:
             result["category_original"] = ""
 
-        container = choose_body_container(soup, host)
+        paragraphs = editorial_paragraphs(soup, host)
+        scoped_copy = paragraphs is not None
+        container = None if scoped_copy else choose_body_container(soup, host)
         # Prime uses BR/text nodes for article copy and a P for image captions.
         # A matching caption must not short-circuit extraction of the full body.
         prime_body = (host == "newsprime.co.kr" or host.endswith(".newsprime.co.kr")) and container is not None and container.get("id") == "news_body_area"
@@ -919,7 +1002,15 @@ def parse_original(url):
             # and an ad banner; keep editorial copy, exclude those UI elements.
             for extra in container.select("p.tip, .article_content_banner"):
                 extra.decompose()
-        paragraphs = extract_paragraphs(container, prefer_full_text=True) if (prime_body or bell_body) else extract_paragraphs(container)
+        if container is not None and host.removeprefix("www.") == "jjan.kr":
+            for extra in container.select(".reply_container, .article_reporter, .arti_copy, "
+                                          ".other_article, .article_sub_titleWrap, .relation_keyword"):
+                extra.decompose()
+        if container is not None and host.removeprefix("www.") == "kbmaeil.com":
+            for extra in container.select(".under_reporter_info, .article_view_banner_01"):
+                extra.decompose()
+        if paragraphs is None:
+            paragraphs = extract_paragraphs(container, prefer_full_text=prime_body or bell_body)
 
         # CPBC's JS article shell has no visible body; its ordinary public
         # frontend fetches contentdata by the exact article media ID.
@@ -931,10 +1022,15 @@ def parse_original(url):
                 if not result["reporters"]:
                     result["reporters"] = normalize_reporter_text(reporter, result["publisher"], host)
 
-        if not any(contains_target_phrase(p) for p in paragraphs):
+        if not scoped_copy and not any(contains_target_phrase(p) for p in paragraphs):
             article_body = clean_text(data.get("articleBody"))
             if contains_target_phrase(article_body):
                 paragraphs = [article_body]
+
+        if host.removeprefix("www.") == "kukinews.com" and paragraphs:
+            if re.fullmatch(r"Copyright\s+[©ⓒ]\s+KUKINEWS\.\s+All Rights Reserved\.",
+                            paragraphs[-1], flags=re.I):
+                paragraphs.pop()
 
         body = "\n".join(paragraphs)
         result["body"] = body
@@ -945,7 +1041,7 @@ def parse_original(url):
         result["secondary"] = secondary_counts(body)
         result["ok"] = bool(body)
         if not body:
-            result["error"] = "BODY_NOT_FOUND"
+            result["error"] = "BODY_LAYOUT_CHANGED" if scoped_copy else "BODY_NOT_FOUND"
         elif result["phrase_count"] == 0:
             result["error"] = "PHRASE_NOT_FOUND"
         return result
@@ -1128,9 +1224,16 @@ def collect_target_candidates(client_id, client_secret, target_date, max_article
     for query in queries:
         for item in fetch_candidates(client_id, client_secret, target_date, query=query):
             # Same published URL may appear in both search responses.
-            key = canonical_article_url(item.get("original_url") or item.get("naver_url"))
+            source = item.get("original_url") or item.get("naver_url")
+            key = canonical_article_url(source, intake=True)
             if key:
                 prior = by_url.setdefault(key, item)
+                legacy = canonical_article_url(source)
+                if key != legacy:
+                    prior["_intake_key"] = key
+                    old_keys = prior.setdefault("_previous_keys", [])
+                    if legacy not in old_keys:
+                        old_keys.append(legacy)
                 # Some search expressions return a syndicated Naver copy and
                 # others only the publisher URL. Keep the verified copy for
                 # the same canonical article instead of discarding it.
@@ -1147,6 +1250,15 @@ def collect_target_candidates(client_id, client_secret, target_date, max_article
 
 def doc_id(url):
     return hashlib.sha256(canonical_article_url(url).encode("utf-8")).hexdigest()[:32]
+
+
+def diagnostic_example(title, url):
+    """Preserve an exact public article locator only on these numeric routes."""
+    text = str(title or "")[:100]
+    if re.fullmatch(r"https?://(?:www\.)?(?:kgnews\.co\.kr/news/article\.html\?no=[0-9]+"
+                    r"|(?:bzeronews|mhnse)\.com/news/articleView\.html\?idxno=[0-9]+)", url):
+        return f"{text} ({url})"
+    return text
 
 
 # Historical correction is explicitly limited to named articles whose
@@ -1420,9 +1532,17 @@ def collect_job(db, run_ref, now, client_id, client_secret, compare_naver, max_a
             "errors": {}, "examples": [],
         })
         domain_stats["seen"] += 1
-        article_ref = db.collection("articles").document(doc_id(original_url))
-
+        article_ref = db.collection("articles").document(doc_id(item.get("_intake_key") or original_url))
         existing = article_ref.get()
+        # A deployment can fall between two runs for the same day. Reuse
+        # an existing article under an observed old route, without rekeying it.
+        if not existing.exists:
+            for old_key in item.get("_previous_keys", []):
+                old_ref = db.collection("articles").document(doc_id(old_key))
+                old = old_ref.get()
+                if old.exists:
+                    article_ref, existing = old_ref, old
+                    break
         existing_data = existing.to_dict() if existing.exists else {}
         # On a rules-only upgrade, do not fetch all previously accepted articles.
         # The stored body already contains the text needed for an idempotent update.
@@ -1565,7 +1685,7 @@ def collect_job(db, run_ref, now, client_id, client_secret, compare_naver, max_a
         if source == "REJECTED":
             domain_stats["rejected"] += 1
             if len(domain_stats["examples"]) < 3:
-                domain_stats["examples"].append(item["api_title"][:100])
+                domain_stats["examples"].append(diagnostic_example(item["api_title"], original_url))
         else:
             domain_stats["accepted"] += 1
         for result, kind in ((original, "original"), (naver, "naver")):

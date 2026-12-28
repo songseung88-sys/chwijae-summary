@@ -6,6 +6,7 @@ no live network / credentials / article body modification.
 import ast
 import json
 import os
+import re
 import unittest
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace
@@ -82,6 +83,7 @@ class CollectorRunLoggingTests(unittest.TestCase):
             "repair_etoday_reporters_once": lambda db: None,
             "collect_target_candidates": lambda *args: ([item], ["검색어"]),
             "doc_id": lambda url: "doc1",
+            "diagnostic_example": function("collector/main.py", "diagnostic_example", {"re": re}),
             "parse_original": lambda url: original,
             "parse_naver": lambda url: {
                 "ok": True, "body": "취재에 따르면 공식 네이버 전송본 내용이다. " * 4,

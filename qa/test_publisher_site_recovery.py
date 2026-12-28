@@ -283,5 +283,87 @@ class PublisherSiteRecovery(unittest.TestCase):
             self.assertEqual(c.parse_original(url)["error"],"HTTP_403")
             get.assert_called_once()
 
+class WeeklyArticleQuality(unittest.TestCase):
+    def parse(self,host,html,status=200):
+        url="https://"+host+"/article/123"
+        with patch.object(c.session,"get",return_value=FakeResponse(status,url,html)) as get:
+            result=c.parse_original(url)
+            get.assert_called_once()
+            return result
+
+    def test_complete_text_around_long_matching_paragraph(self):
+        match="취재를 종합하면 "+"해당 자료를 확인했다. "*16
+        middle="<p>"+match+"</p><aside>본지 확인 결과 광고</aside>"
+        first="<p>첫 <strong>문장</strong>이다.</p>"
+        last="<div>다음 문장.<br>끝이다.</div><div class='related'>취재한 결과 관련기사</div>"
+        for host,tag in c.EDITORIAL_BLOCKS.items():
+            if host in ("digitalchosun.dizzo.com","dizzotv.com"):
+                html="<div id='article'><ul>"+"".join(
+                    "<li class='par'><div class='cont_body'>"+part+"</div></li>"
+                    for part in (first,middle,last))+"</ul></div>"
+            else:
+                attr="id" if tag.startswith("#") else "class"
+                html=f"<div {attr}='{tag[1:]}'>"+first+middle+last+"</div>"
+            with self.subTest(host=host):
+                result=self.parse(host if host.startswith("digital") else "www."+host,
+                                  html+"<p>취재에 따르면 페이지 하단</p>")
+                self.assertEqual(result["paragraphs"],["첫 문장이다.",match.strip(),"다음 문장.","끝이다."])
+                self.assertEqual(result["phrase_count"],1)
+                self.assertEqual(result["error"],"")
+
+    def test_unknown_layout_and_unrelated_widgets_never_pass(self):
+        html=('<script type="application/ld+json">{"@type":"NewsArticle",'
+              '"articleBody":"취재에 따르면 요약"}</script><p>'+BP_TEXT+'</p>')
+        for host in c.EDITORIAL_BLOCKS:
+            self.assertEqual(self.parse(host,html)["error"],"BODY_LAYOUT_CHANGED")
+        self.assertIsNone(c.editorial_paragraphs(BeautifulSoup(html,"html.parser"),"notdizzotv.com"))
+        self.assertEqual(self.parse("asiatime.co.kr","<div id='articleContent'><p>별도 기사</p>"
+                                    "<figure>취재한 결과</figure></div>")["error"],"PHRASE_NOT_FOUND")
+
+    def test_photo_caption_is_not_the_report(self):
+        html=("<div class='viewer'><article><div class='thumCont'><p>"+BP_TEXT+
+              "</p></div>취재에 따르면 기사다.<br>마지막이다.<br>◎공감언론 뉴시스</article></div>")
+        self.assertEqual(self.parse("www.newsis.com",html)["paragraphs"],
+                         ["취재에 따르면 기사다.","마지막이다."])
+
+    def test_notice_is_not_a_missing_selector(self):
+        for host,text,error in (
+            ("www.kgnews.co.kr","기사번호가 누락되어 있거나 잘못된 접근입니다","PUBLISHER_INVALID_REQUEST"),
+            ("www.bzeronews.com","노출대기중인 기사입니다","PUBLICATION_PENDING"),
+            ("www.thepowernews.co.kr","삭제된 기사입니다","ARTICLE_REMOVED"),
+            ("www.labortoday.co.kr","존재하지 않는 링크 입니다","ARTICLE_LINK_NOT_FOUND"),
+        ):
+            html="<script>alert('"+text.encode("unicode_escape").decode()+"');</script>"
+            self.assertEqual(self.parse(host,html)["error"],error)
+            self.assertEqual(self.parse(host,html,403)["error"],"HTTP_403")
+            self.assertEqual(c.publisher_notice(BeautifulSoup(html+"<p>본문</p>","html.parser"),host),"")
+            self.assertEqual(c.publisher_notice(BeautifulSoup(html,"html.parser"),host+".other"),"")
+
+    def test_diagnostic_examples_never_copy_arbitrary_queries(self):
+        url="https://www.kgnews.co.kr/news/article.html?no=123"
+        self.assertIn(url,c.diagnostic_example("기사",url))
+        for other in (url+"&token=x",url.replace("kgnews","other"),url.replace("123","abc")):
+            self.assertEqual(c.diagnostic_example("기사",other),"기사")
+
+    def test_aliases_do_not_replace_fetch_url_and_preserve_naver_copy(self):
+        url="http://www.jmbc.co.kr/news/view_breakingnews/123"
+        other=url.replace("view_breakingnews","view")
+        copy="https://n.news.naver.com/mnews/article/123/0123456789"
+        items=[dict(original_url=url,naver_url="",api_pubdate="2026-12-28"),
+               dict(original_url=other,naver_url=copy,api_pubdate="2026-12-28")]
+        with patch.object(c,"fetch_candidates",return_value=items):
+            found,_=c.collect_target_candidates("","","2026-12-28",100)
+        self.assertEqual(len(found),1)
+        self.assertEqual(found[0]["original_url"],url)
+        self.assertEqual(found[0]["naver_url"],copy)
+        self.assertEqual(found[0]["_intake_key"],other)
+        self.assertEqual(found[0]["_previous_keys"],[url])
+
+    def test_publisher_host_boundary(self):
+        for host,label in (("tvdaily.co.kr","티브이데일리"),("kwangju.co.kr","광주일보")):
+            self.assertEqual(c.normalize_publisher("","www."+host),label)
+            self.assertEqual(c.normalize_publisher("원명","fake"+host),"원명")
+
+
 if __name__=="__main__":
     unittest.main()
