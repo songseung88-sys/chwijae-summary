@@ -27,12 +27,12 @@ def news1_dateline(body, url):
     return collector.normalize_reporter_text(", ".join(names), "뉴스1", host)
 
 
-def body_problem(parsed):
+def body_problem(parsed, *, require_phrase=True):
     """Retain the archive checks without importing its DB, credentials or writer."""
     body = (parsed.get("body") or "").strip()
     if len(body) < 140:
         return "BODY_TOO_SHORT"
-    if not collector.contains_target_phrase(body):
+    if require_phrase and not collector.contains_target_phrase(body):
         return "TARGET_PHRASE_NOT_CONFIRMED"
     if collector.suspicious_body(body):
         return "SCRIPT_OR_STRUCTURED_DATA"

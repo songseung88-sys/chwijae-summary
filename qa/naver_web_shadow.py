@@ -21,6 +21,7 @@ import requests
 
 from collector import main as collector
 from naver_web.adapter import HEADER_RULES, header_reporters, labeled_time, prepare, timestamp
+from naver_web.article_dom import ROOTS, refine_article
 from naver_web.core import AccessRestricted, KST, SearchError, naver_id, original_key
 from naver_web.content import confirmed_absence, publisher_link, resolve_sources, selection, status, usable
 from naver_web.publisher import DENIALS, RUNNER_RESTRICTIONS, publisher_key, publisher_signal, same_article
@@ -328,6 +329,9 @@ class PublicSession(requests.Session):
             return metadata
         response = self.responses[-1]
         host = (urlsplit(response.url).hostname or "").removeprefix("www.")
+        if not naver and host in ROOTS:
+            # Never restore a discarded or conflicting clock from the same page.
+            return metadata
         if not naver and host == "newsis.com" and parsed.get("reporters") == "인턴":
             parsed["reporters"] = ""
         if (not naver and timestamp(metadata) and parsed.get("reporters")
@@ -421,7 +425,8 @@ def replay_publishers(day, pages):
     recovery rate and cannot clear the scheduled portal stop.
     """
     seen, originals, candidates, pending = set(), {}, [], {}
-    verified_bodies = 0
+    verified_bodies = readable_bodies = excluded_no_phrase = 0
+    time_notes = Counter()
     with PublicSession() as session, \
             patch.object(session, "supplement_byline", return_value=""), \
             patch.object(collector, "cpbc_public_article", return_value=None), \
@@ -443,7 +448,18 @@ def replay_publishers(day, pages):
                 pending[index] = signal
                 continue
             with patch.object(collector.session, "get", side_effect=[response]):
-                parsed = usable(collector.parse_original(url))
+                raw = refine_article(collector.parse_original(url), url, response)
+            if raw.get("clock_note"):
+                time_notes[raw["clock_note"]] += 1
+            if raw.get("scoped_body") and raw.get("error") == "PHRASE_NOT_FOUND":
+                readable_bodies += 1
+                stamp = timestamp(raw.get("published_at"))
+                if not stamp or stamp.date() != day:
+                    pending[index] = "outside_day" if stamp else "unverified_time"
+                else:
+                    excluded_no_phrase += 1
+                continue
+            parsed = usable(raw)
             if not parsed.get("ok"):
                 pending[index] = status(parsed)
                 continue
@@ -453,6 +469,7 @@ def replay_publishers(day, pages):
                 pending[index] = "context_unverified"
                 continue
             verified_bodies += 1
+            readable_bodies += 1
             if not stamp or stamp.date() != day:
                 pending[index] = "outside_day" if stamp else "unverified_time"
                 continue
@@ -465,6 +482,8 @@ def replay_publishers(day, pages):
             raise ValueError("Missing publisher sample")
         result = replay(candidates, day, originals, {})
     result.update(scope="known_publishers", total=len(seen), verified_bodies=verified_bodies,
+                  readable_bodies=readable_bodies,
+                  excluded_no_phrase=excluded_no_phrase, time_notes=dict(time_notes),
                   pending=dict(Counter(pending.values())),
                   state="needs_review" if pending or result["rejected"] else "complete")
     return result
@@ -502,6 +521,10 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
                 return result, None
             if is_naver and session.responses and naver_id(session.responses[-1].url) != naver_id(url):
                 return dict(ok=False, error="ARTICLE_MISMATCH"), None
+            if not is_naver and session.responses:
+                result = refine_article(result, url, session.responses[-1])
+                if result.get("clock_note"):
+                    time_notes[result["clock_note"]] += 1
             return result, session.publication(result, is_naver)
 
         def source_state(data, stamp):

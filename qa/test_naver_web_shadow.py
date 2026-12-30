@@ -597,6 +597,20 @@ class PublisherFallbackTests(unittest.TestCase):
         self.assertIsNone(doc)
         self.assertEqual(result["pending"], {"body_unavailable": 1})
 
+    def test_shadow_handoff_uses_the_same_article_boundaries_as_saved_pages(self):
+        fixture = ArticleDomTests
+        card = dict(CARD, original_url=fixture.SBS, publisher="SBS Biz", naver_url="")
+        html = (f'<link rel="canonical" href="{fixture.SBS}">' + fixture.TIME + fixture.HEADER +
+                fixture.ROOT + '<h6>본지 취재 결과</h6>' + self.BODY + '</div></div>')
+        seen, result, doc = self.check("", html, card)
+        self.assertEqual(seen, [fixture.SBS])
+        self.assertEqual(result["phrase_totals"], [1, 0, 0, 0, 0, 0])
+        self.assertEqual(result["time_notes"], {"publication_clock_diff": 1})
+        self.assertEqual(result["reporters_found"], 1)
+        _, result, doc = self.check("", html.replace(fixture.ROOT, "<div><div>"), card)
+        self.assertIsNone(doc)
+        self.assertEqual(result["pending"], {"body_unavailable": 1})
+
     def test_a_failed_read_and_a_nonmatch_are_not_a_verified_exclusion(self):
         for text in ("", "본문 준비 중", "본문에서 해당 표현을 확인할 수 없습니다. " * 15):
             _, result, doc = self.check(self.STAMP + '<div id="dic_area">'+text+'</div>',
@@ -788,3 +802,132 @@ class PublisherOnlyTests(unittest.TestCase):
             page = reader.read(url)
         self.assertIn("기사입니다.", page.text)
         self.assertEqual([call.args[0] for call in reader.get.call_args_list], [root, url, script])
+
+
+class ArticleDomTests(unittest.TestCase):
+    SBS = "https://biz.sbs.co.kr/article/20000000001"
+    HUB = SBS.replace("/article/", "/article_hub/") + "?division=NAVER"
+    NEWS = "https://www.news1.kr/test/section/1234567"
+    COPY = "공개된 본문 구간과 실제 문단 순서를 확인하기 위한 가상 기사입니다. " * 5
+    TIME = '<meta property="article:published_time" content="2026-12-26T07:11:00+09:00">'
+    HEADER = ('<div class="article_header"><div class="ah_info">'
+              '<span class="ahi_name">홍길동 기자</span>'
+              '<span class="ahi_date">입력 2026.12.26.07:15</span></div></div>')
+    ROOT = '<div class="article_body"><div id="cnbc-front-articleContent-area-font">'
+    BOX = '<article><div id="articleBodyContent" itemprop="articleBody">'
+    SIGN = '<div class="box--report-top"><a class="report-by">김한글 기자</a></div>'
+
+    def page(self, url, inner):
+        return f'<link rel="canonical" href="{url}"><meta property="og:url" content="{url}">' + self.TIME + inner
+
+    def parse(self, url, html):
+        from collector import main
+        from naver_web.article_dom import refine_article
+        page = response(url, html)
+        with patch.object(main.session, "get", side_effect=[page]):
+            return refine_article(main.parse_original(url), url, page)
+
+    def saved(self, url, html):
+        from qa.naver_web_publishers import replay_saved_html
+        with patch("socket.getaddrinfo", side_effect=AssertionError("DNS")), \
+                patch("playwright.sync_api.BrowserType.launch", side_effect=AssertionError("JS")):
+            return replay_saved_html(DAY, [(url, html)])
+
+    def test_sbs_hub_keeps_br_paragraph_order_and_excludes_caption_and_credit(self):
+        html = self.page(self.SBS, self.HEADER + self.ROOT +
+                         '<div><h6>사진 취재를 종합하면</h6></div>' + self.COPY + '<br><br>'
+                         '<div class="module_ad_w03">본지 확인 결과</div>취재에 <b>따르면</b> 두 번째다.'
+                         '</div><p class="article_copy">본지 취재 결과</p></div>')
+        parsed = self.parse(self.HUB, html)
+        self.assertEqual(parsed["paragraphs"], [self.COPY.strip(), "취재에 따르면 두 번째다."])
+        self.assertEqual((parsed["phrase_count"], parsed["phrase_contexts"][0]["paragraph_no"]), (1, 2))
+        self.assertEqual(parsed["reporters"], "홍길동")
+        self.assertEqual(parsed["published_at"], "2026-12-26T07:11:00+09:00")
+        self.assertEqual(parsed["displayed_input"], "2026-12-26T07:15:00+09:00")
+        report = self.saved(self.HUB, html)
+        self.assertEqual(report["time_notes"], {"publication_clock_diff": 1})
+        self.assertEqual((report["accepted"], report["reporters_found"]), (1, 1))
+        self.assertEqual(report["phrase_totals"], [0, 0, 1, 0, 0, 0])
+        self.assertNotIn("홍길동", str(report))
+        self.assertNotIn(self.HUB, str(report))
+
+    def test_news1_valid_negative_is_separate_from_a_failure_or_a_positive(self):
+        html = self.page(self.NEWS, self.SIGN + self.BOX +
+                         '<figure><figcaption>취재에 따르면</figcaption></figure>'
+                         '<div class="ads-article-warp"><p>본지 확인결과</p></div>'
+                         '<p style="display: none">취재를 한 결과</p>'
+                         '<p>' + self.COPY + '</p><p>work@example.org</p></div>'
+                         '<aside><p>본보 취재 결과</p></aside></article>'
+                         '<script id="__NEXT_DATA__" type="application/json">'
+                         '{"related":{"summary":"취재를 종합하면"}}</script>'
+                         '<time id="updated" datetime="2026-12-27T02:00:00+09:00"></time>')
+        parsed = self.parse(self.NEWS, html)
+        self.assertEqual(parsed["paragraphs"], [self.COPY.strip()])
+        self.assertEqual(parsed["reporters"], "김한글")
+        self.assertEqual(parsed["phrase_count"], 0)
+        report = self.saved(self.NEWS, html)
+        self.assertEqual((report["readable_bodies"], report["excluded_no_phrase"]), (1, 1))
+        self.assertEqual((report["verified_bodies"], report["accepted"], report["pending"]), (0, 0, {}))
+        self.assertEqual((report["scope"], report["state"]), ("saved_html", "complete"))
+        positive = html.replace(self.SIGN, "").replace(self.COPY, "(광주=뉴스1) 김한글 기자 = 본지 취재결과 " + self.COPY)
+        report = self.saved(self.NEWS, positive)
+        self.assertEqual((report["accepted"], report["reporters_found"], report["excluded_no_phrase"]), (1, 1, 0))
+        self.assertEqual(report["phrase_totals"], [0, 1, 0, 0, 0, 0])
+        self.assertEqual(self.saved(self.NEWS, html.replace(self.TIME, ""))["pending"], {"unverified_time": 1})
+
+    def test_conflicting_news_metadata_cannot_supply_time_or_identity(self):
+        data = ('<script type="application/ld+json">{"@type":"NewsArticle","url":"' + self.NEWS +
+                '","datePublished":"2026-12-25T22:11:00Z","dateModified":"2026-12-28T10:00:00Z"}</script>')
+        html = self.page(self.NEWS, self.BOX + "<p>취재에 따르면 " + self.COPY + "</p></div></article>")
+        report = self.saved(self.NEWS, html + data)
+        self.assertEqual((report["accepted"], report["time_notes"]), (1, {}))
+        conflict = self.saved(self.NEWS, html + data.replace("25T22", "24T22"))
+        self.assertEqual(conflict["time_notes"], {"publication_day_conflict": 1})
+        self.assertEqual(conflict["pending"], {"unverified_time": 1})
+        other = self.saved(self.NEWS, html + data.replace("1234567", "1234568"))
+        self.assertEqual(other["pending"], {"ARTICLE_MISMATCH": 1})
+
+    def test_wrong_identity_missing_root_short_body_or_access_gate_never_means_zero(self):
+        html = self.page(self.SBS, self.HEADER + self.ROOT + "취재를 종합하면 " + self.COPY + "</div></div>")
+        for page, reason in (
+                (html.replace("20000000001", "20000000002", 1), "ARTICLE_MISMATCH"),
+                (html.replace(self.SBS, self.SBS + "?id=42"), "ARTICLE_MISMATCH"),
+                (html.replace(self.ROOT, "<div><div>"), "BODY_NOT_FOUND"),
+                (html.replace(self.ROOT, self.ROOT * 2), "BODY_NOT_FOUND"),
+                (html.replace('class="article_body"', 'class="article_body" hidden'), "BODY_NOT_FOUND"),
+                (html.replace(self.COPY, ""), "BODY_TOO_SHORT"),
+                (html.replace("2026.12.26", "2026.12.25"), "unverified_time"),
+                (html + '<form action="/login"><input type="password"></form>', "login")):
+            with self.subTest(reason=reason):
+                result = self.saved(self.HUB, page)
+                self.assertEqual(result["pending"], {reason: 1})
+                self.assertEqual((result["accepted"], result["excluded_no_phrase"]), (0, 0))
+        teaser = self.page(self.NEWS, '<meta property="og:description" content="본지 확인결과 ' +
+                           self.COPY + '"><main><p>취재에 따르면 ' + self.COPY + '</p></main>')
+        self.assertEqual(self.saved(self.NEWS, teaser)["pending"], {"BODY_NOT_FOUND": 1})
+
+    def test_sbs_public_js_shell_reuses_get_checks_resource_policy_and_waits_for_text(self):
+        from qa.naver_web_publishers import PublisherReader, check_publishers
+        origin = "https://biz.sbs.co.kr"
+        data = "https://static-api.biz.sbs.co.kr"
+        script = "/js/cnbc-front-pc-test.js"
+        shell = self.page(self.SBS, self.HEADER + '<div id="app-cnbc-front"></div>'
+                          f'<script src="{script}"></script>')
+        js = response(origin + script, """
+            const app = document.getElementById('app-cnbc-front');
+            app.innerHTML = '<div class="article_body"><div id="cnbc-front-articleContent-area-font">로딩</div></div>';
+            fetch('https://static-api.biz.sbs.co.kr/synthetic').then(r => r.text()).then(t => {
+                setTimeout(() => app.firstChild.firstChild.textContent = t, 100);
+            });""")
+        js.headers["Content-Type"] = "application/javascript"
+        answer = response(data + "/synthetic", "본지 확인 결과 " + self.COPY)
+        answer.headers["Access-Control-Allow-Origin"] = origin
+        pages = [response(origin + "/robots.txt", PublisherOnlyTests.ALLOW), response(self.SBS, shell),
+                 js, response(data + "/robots.txt", PublisherOnlyTests.ALLOW), answer]
+        reader = PublisherReader(get=Mock(side_effect=pages))
+        with patch("time.sleep"):
+            report = check_publishers(DAY, [self.SBS], reader=reader)
+        self.assertEqual([call.args[0] for call in reader.get.call_args_list], [p.url for p in pages])
+        self.assertEqual(report["accepted"], 1)
+        self.assertEqual(report["requests"]["rendered"], 1)
+        self.assertEqual(self.saved(self.SBS, shell)["pending"], {"BODY_NOT_FOUND": 1})

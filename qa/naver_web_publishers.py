@@ -10,6 +10,7 @@ from bs4 import BeautifulSoup
 from protego import Protego
 import requests
 
+from naver_web.article_dom import ROOTS, SBS, identified
 from naver_web.publisher import (DENIALS, RUNNER_RESTRICTIONS, publisher_key,
                                  publisher_signal, same_article)
 
@@ -126,6 +127,7 @@ class PublisherReader:
         from playwright.sync_api import Error, sync_playwright
         origin = urlsplit(response.url)
         host = origin.hostname.removeprefix("www.")
+        selector = ROOTS[SBS] if host == SBS else "article section.article-body"
         blocked = []
         resources = {}
 
@@ -135,7 +137,11 @@ class PublisherReader:
                 route.fulfill(status=200, content_type="text/html; charset=utf-8", body=response.text)
                 return
             dest = urlsplit(request.url)
-            if (blocked or request.method != "GET" or dest[:2] != origin[:2]
+            # Only the page itself may initiate a public data request. Check this
+            # separate publisher origin's policy too, and preserve browser CORS.
+            sbs_data = (host == SBS and dest[:2] == ("https", "static-api.biz.sbs.co.kr")
+                        and request.resource_type in {"xhr", "fetch"})
+            if (blocked or request.method != "GET" or (dest[:2] != origin[:2] and not sbs_data)
                     or request.resource_type not in {"script", "stylesheet", "xhr", "fetch"}):
                 route.abort()
                 return
@@ -155,8 +161,12 @@ class PublisherReader:
                     return
                 resources[request.url] = resource
             resource = resources[request.url]
-            route.fulfill(status=200, content_type=resource.headers.get("Content-Type", "application/octet-stream"),
-                          body=resource.content)
+            headers = {"Content-Type": resource.headers.get("Content-Type", "application/octet-stream")}
+            if sbs_data:
+                for key in ("Access-Control-Allow-Origin", "Access-Control-Allow-Credentials"):
+                    if key in resource.headers:
+                        headers[key] = resource.headers[key]
+            route.fulfill(status=200, headers=headers, body=resource.content)
 
         try:
             with sync_playwright() as pw:
@@ -165,10 +175,16 @@ class PublisherReader:
                                         user_agent=AGENT + "/1.0 (non-commercial article quality check)")
                 page.route("**/*", route_request)
                 page.goto(response.url, wait_until="domcontentloaded", timeout=120000)
-                page.locator("article section.article-body").first.wait_for(state="visible", timeout=12000)
+                page.locator(selector).first.wait_for(state="visible", timeout=12000)
+                if host == SBS:
+                    page.wait_for_function(
+                        """selector => {
+                            const body = document.querySelector(selector);
+                            return body && body.innerText.trim().length >= 140;
+                        }""", arg=selector, timeout=12000)
                 if blocked or not same_article(response.url, page.url):
                     raise Unavailable(blocked[0] if blocked else "render_mismatch")
-                if len(page.locator("article section.article-body").first.inner_text().strip()) < 140:
+                if len(page.locator(selector).first.inner_text().strip()) < 140:
                     raise Unavailable("render_incomplete")
                 result = requests.Response()
                 result.status_code, result.url, result.encoding = 200, page.url, "utf-8"
@@ -221,6 +237,13 @@ class PublisherReader:
                         and not soup.select_one("article section.article-body")
                         and len(soup.get_text(" ", strip=True)) < 140):
                     return self._render_article(response)
+            if parts.netloc == SBS and parts.scheme == "https":
+                soup = BeautifulSoup(response.text, "html.parser")
+                body = soup.select_one(ROOTS[SBS])
+                if (soup.select_one("#app-cnbc-front") and not (body and body.get_text(strip=True))
+                        and soup.select_one('script[src^="/js/cnbc-front-pc-"]')
+                        and identified(soup, url, {}) and len(soup.get_text(" ", strip=True)) < 140):
+                    return self._render_article(response)
             return response
         raise Unavailable("redirect_limit")
 
@@ -245,3 +268,19 @@ def check_publishers(day, urls, *, reader=None):
     result = replay_publishers(day, pages)
     result.update(fetch_errors=dict(reasons), requests=dict(reader.stats))
     return result
+
+
+def replay_saved_html(day, articles):
+    """Offline (expected URL, rendered HTML text) pairs, never passed to the browser."""
+    from qa.naver_web_shadow import replay_publishers
+
+    def pages():
+        for url, html in articles:
+            if urlsplit(publisher_key(url)).hostname not in ROOTS or not isinstance(html, str):
+                raise ValueError("Expected publisher URL and saved article HTML")
+            response = requests.Response()
+            response.url, response.status_code, response.encoding = url, 200, "utf-8"
+            response._content = html.encode("utf-8")
+            yield url, response
+
+    return dict(replay_publishers(day, pages()), scope="saved_html")
