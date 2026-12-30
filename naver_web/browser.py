@@ -4,14 +4,14 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .core import ORDERS, SearchError, search_url
+from .core import AccessRestricted, ORDERS, SearchError, search_url
 
 SNAPSHOT = Path(__file__).with_name("snapshot.js").read_text(encoding="utf-8")
 
 
 def check_snapshot(state, query, order, day):
     if state["restricted"]:
-        raise SearchError("access_restricted")
+        raise AccessRestricted("search_page", "restriction_notice")
     if state["error"]:
         raise SearchError("load_failure")
     header = re.sub(r"\s+", " ", state["header"])
@@ -37,8 +37,9 @@ def read_page(page, query, order, day, *, network_error=lambda: None,
     stable_since = None
     while time.monotonic() < deadline:
         state = page.evaluate(SNAPSHOT)
-        if network_error():
-            raise SearchError(network_error())
+        issue = network_error()
+        if issue:
+            raise issue if isinstance(issue, SearchError) else SearchError(issue)
         empty = check_snapshot(state, query, order, day)
         cards = state["cards"]
         if cards[:len(prior)] != prior:
@@ -77,14 +78,14 @@ def fetch_page(context, query, order, day):
         nonlocal problem
         if relevant(response.request) and response.status >= 400:
             if response.status in (401, 403, 429):
-                problem = "access_restricted"
+                problem = AccessRestricted("search_resource", f"http_{response.status}")
             else:
-                problem = problem or "load_failure"
+                problem = problem or SearchError("load_failure")
 
     def request_failed(request):
         nonlocal problem
         if relevant(request):
-            problem = problem or "load_failure"
+            problem = problem or SearchError("load_failure")
 
     page.on("response", response_seen)
     page.on("requestfailed", request_failed)
@@ -92,11 +93,15 @@ def fetch_page(context, query, order, day):
         response = page.goto(search_url(query, order, day),
                              wait_until="domcontentloaded", timeout=30000)
         if response and response.status in (401, 403, 429):
-            raise SearchError("access_restricted")
+            raise AccessRestricted("search_page", f"http_{response.status}")
+        if isinstance(problem, AccessRestricted):
+            raise problem
         if not response or response.status >= 400:
             raise SearchError("load_failure")
-        if urlsplit(page.url).hostname != "search.naver.com":
-            raise SearchError("access_restricted")
+        host = urlsplit(page.url).hostname
+        if host != "search.naver.com":
+            signal = {"nid.naver.com": "login", "captcha.naver.com": "captcha"}.get(host)
+            raise AccessRestricted("search_page", signal or "unexpected_destination")
         page.wait_for_function("""() => {
           const t = document.body?.innerText || '';
           return document.querySelector('.fds-news-item-list-tab a[data-heatmap-target=".tit"]')
@@ -105,17 +110,17 @@ def fetch_page(context, query, order, day):
         return read_page(page, query, order, day, network_error=lambda: problem)
     except TimeoutError as exc:
         if problem:
-            raise SearchError(problem) from exc
+            raise problem from exc
         try:
             state = page.evaluate(SNAPSHOT)
         except Error:
             raise SearchError("navigation_timeout") from exc
         if state["restricted"]:
-            raise SearchError("access_restricted") from exc
+            raise AccessRestricted("search_page", "restriction_notice") from exc
         if state["busy"] or not state["header"] or state["error"]:
             raise SearchError("load_timeout") from exc
         raise SearchError("unrecognized_results") from exc
     except Error as exc:
-        raise SearchError(problem or "browser_error") from exc
+        raise (problem or SearchError("browser_error")) from exc
     finally:
         page.close()

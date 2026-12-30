@@ -14,6 +14,21 @@ class SearchError(Exception):
     """Stable, log-safe reason. Never include page text, cookies or response bodies."""
 
 
+class AccessRestricted(SearchError):
+    """One stop condition with a small, explicitly public diagnostic vocabulary."""
+    STAGES = {"search_page", "search_resource", "portal_article", "publisher_redirect",
+              "byline_redirect", "verification", "search"}
+    SIGNALS = {"http_401", "http_403", "http_429", "login", "captcha", "captcha_reference",
+               "restriction_notice", "unexpected_destination", "unknown"}
+
+    def __init__(self, stage, signal, *, finished=None, planned=None):
+        super().__init__("access_restricted")
+        self.info = {"stage": stage if stage in self.STAGES else "verification",
+                     "signal": signal if signal in self.SIGNALS else "unknown"}
+        if type(finished) is int and type(planned) is int and 0 <= finished <= planned:
+            self.info.update(checked_before_stop=finished, planned=planned)
+
+
 def yesterday(now=None):
     return (now or datetime.now(KST)).astimezone(KST).date() - timedelta(days=1)
 
@@ -182,6 +197,8 @@ def run_day(fetch, day, queries):
                 hits.extend(rows)
             except SearchError as exc:
                 record.update(status="error", error=str(exc))
+                if isinstance(exc, AccessRestricted):
+                    record.update(exc.info)
             record["seconds"] = round(time.monotonic()-begin, 2)
             if record.get("error") == "access_restricted":
                 break

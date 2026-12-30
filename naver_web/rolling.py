@@ -1,14 +1,14 @@
 """Read-only three-hour rehearsal. Keep hashes and decisions, never article contents."""
 from collections import Counter
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import json
 import os
 from pathlib import Path
 import re
 import time
 
-from .core import KST, SearchError, matched_indices, run_day, signature
+from .core import AccessRestricted, KST, SearchError, matched_indices, run_day, signature
 
 VERSION = 1
 STATE = Path("outputs/naver-pilot/state.json")
@@ -29,11 +29,24 @@ def read_state(path):
     if (data["version"] != VERSION or type(data["halted"]) is not bool
             or not all(re.fullmatch(r"[0-9a-f]{32}", k) for k in data["restricted"])):
         raise SearchError("invalid_state")
+    if "stop" in data:
+        stop = data["stop"]
+        if (not data["halted"] or not isinstance(stop, dict)
+                or stop.get("stage") not in AccessRestricted.STAGES
+                or stop.get("signal") not in AccessRestricted.SIGNALS
+                or not re.fullmatch(r"\d{4}-\d\d-\d\d", stop.get("day", ""))):
+            raise SearchError("invalid_stop")
     for day, entry in data["days"].items():
         if not re.fullmatch(r"\d{4}-\d\d-\d\d", day):
             raise SearchError("invalid_day")
+        date.fromisoformat(day)
+        if (type(entry["closed"]) is not bool or not isinstance(entry["slots"], list)
+                or not all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d", s) for s in entry["slots"])):
+            raise SearchError("invalid_slots")
         for row in entry["rows"]:
             if (not row["keys"] or not all(KEY.fullmatch(x) for x in row["keys"])
+                    or not set(row["day_keys"]) <= set(row["keys"])
+                    or type(row["byline"]) is not bool or type(row["latest"]) is not bool
                     or row["status"] not in REASONS or row["attempts"] not in (0, 1, 2)
                     or row.get("body_path", "prior_unknown") not in BODY_PATHS):
                 raise SearchError("invalid_row")
@@ -48,23 +61,49 @@ def save_state(path, data):
     os.replace(temp, path)
 
 
+def preflight(path, *, hold=False):
+    """Inspect the existing trial offline. A lost cache is never a fresh authorization."""
+    if not path.is_file():
+        return dict(state="blocked", error="missing_state")
+    try:
+        data = read_state(path)
+    except (OSError, KeyError, TypeError, AttributeError, SearchError, ValueError):
+        return dict(state="blocked", error="invalid_state")
+    if data["halted"]:
+        info = data.get("stop", {})
+        return dict(state="blocked", error="previous_access_restriction",
+                    **{k: info[k] for k in ("day", "stage", "signal") if k in info})
+    if hold:
+        return dict(state="blocked", error="review_required")
+    if not data["days"]:
+        return dict(state="blocked", error="empty_history")
+    return dict(state="ready")
+
+
 def target_days(now, state):
-    """Close yesterday on the first tick after midnight, catch a delayed run before 07 KST."""
+    """Close a missed day even when the first scheduled runner starts after 07 KST."""
     local = now.astimezone(KST)
     today = local.date()
     previous = today - timedelta(days=1)
     prior = state["days"].get(str(previous), {})
-    if local.hour < 7 and not prior.get("closed"):
-        return [previous, today]
-    return [today]
+    days = []
+    if (not prior.get("closed") and
+            (local.hour < 7 or any(k <= str(previous) for k in state["days"]))):
+        days.append(previous)
+    days.append(today)
+    return days
 
 
-def merge(entry, report, groups, day, now, verify, restricted, deadline):
-    """Re-scan all cards. A verified body can only be enriched, never downgraded."""
+def validate_discovery(day, report, groups):
     if (report.get("state") != "complete" or report.get("completed") != 20
             or report.get("day") != str(day) or report.get("unique") != len(groups)
             or signature(groups) != report.get("union_keys")):
         raise SearchError("incomplete_batch")
+
+
+def merge(entry, report, groups, day, now, verify, restricted, deadline):
+    """Re-scan all cards. A verified body can only be enriched, never downgraded."""
+    validate_discovery(day, report, groups)
     entry = deepcopy(entry or dict(rows=[], slots=[], closed=False))
     # Legacy cache rows can include a recoverable NAVER read error recorded
     # as publisher_restricted. Recheck the public copy, never lift a host block.
@@ -200,23 +239,39 @@ def search(day):
     return report, groups
 
 
-def run(now, fetch, verify, path=STATE):
+def run(now, fetch, verify, path=STATE, *, trial=False):
     state = read_state(path)
     if state["halted"]:
         emit("INCOMPLETE", {"error": "previous_access_restriction"})
         return 1
     restricted = set(state["restricted"])
     days = target_days(now, state)
+    if trial:
+        # On Jan 25 the only eligible publication day is Jan 24.
+        days = [d for d in days if date(2026,12,27) <= d <= date(2027,1,24)]
     deadline = time.monotonic() + 640
     exit_code = 0
     for day in days:
         started = time.monotonic()
+        phase = "search"
         try:
+            if started >= deadline:
+                raise SearchError("tick_budget_exhausted")
             report, groups = fetch(day)
             if report.get("state") != "complete":
                 reasons = [q["error"] for q in report.get("runs", []) if q.get("error")]
-                raise SearchError("access_restricted" if "access_restricted" in reasons else
-                                  report.get("error") or next(iter(reasons), "incomplete_search"))
+                for row in report.get("runs", []):
+                    if row.get("error") == "access_restricted":
+                        raise AccessRestricted(row.get("stage", "search"), row.get("signal", "unknown"))
+                raise SearchError(report.get("error") or next(iter(reasons), "incomplete_search"))
+            validate_discovery(day, report, groups)
+            phase = "verification"
+            # Independent search evidence survives a blocked or timed-out article read.
+            # These lines cannot be mistaken for a completed TICK by compare.audit.
+            emit("DISCOVERY", dict(day=str(day), completed=report["completed"], unique=len(groups),
+                                   latest=report["latest"], recovered_by_oldest=report["recovered_by_oldest"]))
+            for i in range(0, len(groups), 20):
+                emit("DISCOVERY_KEYS", dict(day=str(day), offset=i, keys=report["union_keys"][i:i+20]))
             entry = merge(state["days"].get(str(day)), report, groups, day, now,
                           verify, restricted, deadline)
             entry["last"]["wall_seconds"] = round(time.monotonic() - started, 2)
@@ -224,10 +279,15 @@ def run(now, fetch, verify, path=STATE):
             emit_day(day, entry)
         except (SearchError, ValueError) as exc:
             reason = str(exc) if isinstance(exc, SearchError) else "ambiguous_identity"
-            emit("INCOMPLETE", dict(day=str(day), error=reason))
+            info = exc.info if isinstance(exc, AccessRestricted) else {"stage": phase}
             exit_code = 1
             if reason == "access_restricted":
                 state["halted"] = True
+                state["stop"] = dict(day=str(day), signal=info.get("signal", "unknown"), stage=info["stage"])
+                # Commit the stop before emitting output, even on a broken log stream.
+                state["restricted"] = sorted(restricted)
+                save_state(path, state)
+            emit("INCOMPLETE", dict(day=str(day), error=reason, **info))
         finally:
             state["restricted"] = sorted(restricted)
             cutoff = str(now.astimezone(KST).date() - timedelta(days=2))
@@ -238,6 +298,30 @@ def run(now, fetch, verify, path=STATE):
     return exit_code
 
 
-if __name__ == "__main__":
+def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--preflight", action="store_true")
+    args = parser.parse_args()
+    automated = os.getenv("GITHUB_ACTIONS") == "true"
+    if args.preflight or automated:
+        result = preflight(STATE, hold=automated and os.getenv("PILOT_MODE") != "live")
+        emit("PREFLIGHT", result)
+        if args.preflight:
+            if automated and os.getenv("GITHUB_OUTPUT"):
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                    print("state=" + result["state"], file=f)
+                    print("reason=" + result.get("error", "ready"), file=f)
+            return 0
+        if result["state"] != "ready":
+            return 1
+    now = datetime.now(KST)
+    if automated and not (datetime(2026,12,27,tzinfo=KST) <= now < datetime(2027,1,25,7,tzinfo=KST)):
+        emit("SKIP", dict(reason="trial_closed"))
+        return 0
     from qa.naver_web_shadow import verify
-    raise SystemExit(run(datetime.now(KST), search, verify))
+    return run(now, search, verify, trial=automated)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

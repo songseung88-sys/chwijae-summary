@@ -21,7 +21,7 @@ import requests
 
 from collector import main as collector
 from naver_web.adapter import HEADER_RULES, header_reporters, labeled_time, prepare, timestamp
-from naver_web.core import KST, SearchError, naver_id, original_key
+from naver_web.core import AccessRestricted, KST, SearchError, naver_id, original_key
 from naver_web.content import confirmed_absence, publisher_link, resolve_sources, selection, status
 from qa.test_collector_run_reliability import FakeDB
 
@@ -35,6 +35,34 @@ BYLINE_HEADERS = {"dailymedi.com": "#reporterBox .report"}
 # Restricted responses observed in the isolated GitHub runner. Do not retry
 # those publishers from the pilot. This list is not used by the production job.
 RUNNER_RESTRICTIONS = {"kukinews.com", "news1.kr", "businesspost.co.kr", "dealsite.co.kr"}
+PORTAL_GATES = {"nid.naver.com": "login", "captcha.naver.com": "captcha"}
+DENIALS = (401, 403, 429)
+
+
+def portal_signal(response):
+    """Never treat an ambiguous CAPTCHA reference as permission to continue."""
+    host = urlsplit(response.url).hostname
+    if response.status_code in DENIALS:
+        return f"http_{response.status_code}"
+    if host in PORTAL_GATES:
+        return PORTAL_GATES[host]
+    if response.is_redirect:
+        target = urlsplit(urljoin(response.url, response.headers["Location"])).hostname
+        if target in PORTAL_GATES:
+            return PORTAL_GATES[target]
+    prefix = response.content[:20000].lower()
+    if b"captcha.naver.com" in prefix:
+        return "captcha_reference"
+    if response.status_code == 200:
+        # An interstitial can be returned as 200. Do not match article copy.
+        soup = BeautifulSoup(response.content, "html.parser")
+        if soup.select_one('iframe[src*="captcha"], input[name="captcha"]'):
+            return "captcha"
+        if not soup.select_one("#dic_area, #newsct_article"):
+            if re.search(r"자동입력 방지|비정상적인 접근|서비스 이용이 제한|접근이 제한|"
+                         r"자동화된 요청|unusual traffic|access denied", soup.get_text(" ", strip=True)[:1200], re.I):
+                return "restriction_notice"
+    return ""
 
 
 def host_key(host):
@@ -77,6 +105,7 @@ class PublicSession(requests.Session):
         self.trust_env = False
         self.responses = []
         self.blocked = False
+        self.signal = "unknown"
         self.stack = ExitStack()
         self.browser = None
         self.rendered = Counter()
@@ -91,6 +120,11 @@ class PublicSession(requests.Session):
         self.restricted = True
         raise requests.RequestException("publisher access restricted")
 
+    def portal_restricted(self, signal):
+        self.blocked = True
+        self.signal = signal
+        raise requests.RequestException("access restricted")
+
     def close(self):
         self.stack.close()
         super().close()
@@ -103,19 +137,20 @@ class PublicSession(requests.Session):
             self.browser = self.stack.enter_context(pw.chromium.launch())
         page = self.browser.new_page(locale="ko-KR", timezone_id="Asia/Seoul")
 
-        def stop():
+        def stop(signal):
             self.rendered["restricted"] += 1
-            if (urlsplit(page.url).hostname or "").endswith(".naver.com"):
-                self.blocked = True
-                raise requests.RequestException("access restricted")
+            target = urlsplit(page.url).hostname or ""
+            if target == "naver.com" or target.endswith(".naver.com"):
+                self.portal_restricted(signal)
             self.publisher_restricted(host)
 
         try:
             response = page.goto(url, wait_until="domcontentloaded", timeout=20000)
             destination = (urlsplit(page.url).hostname or "").removeprefix("www.")
-            if (response and response.status in (401, 403, 429)) or (
-                    destination in {"nid.naver.com", "captcha.naver.com"}):
-                stop()
+            if response and response.status in DENIALS:
+                stop(f"http_{response.status}")
+            if destination in PORTAL_GATES:
+                stop(PORTAL_GATES[destination])
             if not response or destination != host:
                 self.rendered["unexpected_page"] += 1
                 raise requests.RequestException("publisher redirect")
@@ -127,7 +162,7 @@ class PublicSession(requests.Session):
                 except TimeoutError:
                     self.rendered["no_header"] += 1
                 if page.locator('iframe[src*="captcha"], input[name=captcha]').first.is_visible():
-                    stop()
+                    stop("captcha")
             result = requests.Response()
             result.status_code = response.status
             result.url = page.url
@@ -151,6 +186,8 @@ class PublicSession(requests.Session):
                 or self.blocked):
             raise requests.RequestException("unapproved destination")
         publisher = host.removeprefix("www.")
+        if host in PORTAL_GATES:
+            self.portal_restricted(PORTAL_GATES[host])
         if publisher in self.restricted_hosts or host_key(publisher) in self.restricted_keys:
             self.publisher_restricted(host)
         answers = socket.getaddrinfo(host, u.port or 443, type=socket.SOCK_STREAM)
@@ -163,11 +200,10 @@ class PublicSession(requests.Session):
     def observe(self, response, **_):
         host = urlsplit(response.url).hostname or ""
         if host == "naver.com" or host.endswith(".naver.com"):
-            if (response.status_code in (401, 403, 429) or host == "nid.naver.com"
-                    or b"captcha.naver.com" in response.content[:20000].lower()):
-                self.blocked = True
-                raise requests.RequestException("access restricted")
-        elif response.status_code in (401, 403, 429):
+            signal = portal_signal(response)
+            if signal:
+                self.portal_restricted(signal)
+        elif response.status_code in DENIALS:
             self.publisher_restricted(host)
         if response.status_code == 200:
             self.responses.append(response)
@@ -185,7 +221,7 @@ class PublicSession(requests.Session):
             rendered = self.rendered_response(response.url, host)
         except (requests.RequestException, RenderError):
             if self.blocked:
-                raise SearchError("access_restricted")
+                raise AccessRestricted("byline_redirect", self.signal)
             self.rendered["byline_unavailable"] += 1
             return ""
         target = urlsplit(rendered.url)
@@ -301,9 +337,14 @@ def verify(report, groups, day, *, selected=None, restricted=None, deadline=None
         def parse(fn, url, is_naver=False):
             session.responses.clear()
             session.restricted = False
-            result = fn(url)
+            try:
+                result = fn(url)
+            except requests.RequestException:
+                if not session.blocked:
+                    raise
             if session.blocked:
-                raise SearchError("access_restricted")
+                raise AccessRestricted("portal_article" if is_naver else "publisher_redirect",
+                                       session.signal, finished=len(routes), planned=len(indices))
             if session.restricted:
                 result["error"] = "PUBLISHER_RESTRICTED"
                 return result, None

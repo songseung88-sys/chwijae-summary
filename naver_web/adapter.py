@@ -35,6 +35,7 @@ HEADER_RULES = {
     "worklaw.co.kr": ("ul.view_wrap > li > p", "등록"),
     "nongmin.com": (".view_cont .view_data .inr", "입력"),
     "newstomato.com": (".rn_sti_case .rn_sdate", ""),
+    "kwangju.co.kr": (".Tline .read_time", ""),
 }
 
 
@@ -43,8 +44,8 @@ def header_clock(text, label):
     prefix = (r"(?:기사\s*|최초\s*)?" + re.escape(label) + r"(?:일시|일|시간)?\s*[:：]?\s*"
               if label else "")
     match = re.match(
-        prefix + r"(\d{4})\s*[./년-]\s*(\d{1,2})\s*[./월-]\s*(\d{1,2})[.일]?\s+"
-        r"(?:\([월화수목금토일]\)\s*)?(?:(오전|오후)\s*)?(\d{1,2}):(\d\d)(:\d\d)?"
+        prefix + r"(\d{4})\s*[./년-]\s*(\d{1,2})\s*[./월-]\s*(\d{1,2})[.일]?"
+        r"(?:\s*\([월화수목금토일]\)\s*|\s+)(?:(오전|오후)\s*)?(\d{1,2}):(\d\d)(:\d\d)?"
         r"(?=\s|$|[/|,·]|수정|발행일)", text)
     if not match:
         return None
@@ -112,6 +113,8 @@ def header_reporters(soup, url):
         selector = ".news_hawk .teb_btn #writeName"
     elif host == "dailymedi.com":
         selector = "#reporterBox .report"
+    elif host == "babytimes.co.kr":
+        selector = "header.article-view-header .article-head-info .info-text > ul.no-bullet > li"
     else:
         return ""
     names = []

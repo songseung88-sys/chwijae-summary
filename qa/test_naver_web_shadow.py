@@ -13,7 +13,7 @@ from naver_web.content import news1_dateline
 from qa.test_collector_run_reliability import Document, FakeDB
 from qa.test_target_phrase_expansion import load_targets
 from qa.test_naver_web import Q, QUERIES, CARD, DAY
-from naver_web.core import run_day, SearchError
+from naver_web.core import AccessRestricted, run_day, SearchError
 
 
 def response(url, body, status=200):
@@ -95,6 +95,60 @@ class HandoffTests(unittest.TestCase):
             with self.assertRaisesRegex(SearchError, "access_restricted"):
                 verify(self.report, self.groups, DAY)
             replay.assert_not_called()
+
+    def test_distinguish_denials_and_redirects_without_logging_content(self):
+        url="https://n.news.naver.com/article/001/001?private=secret"
+        for code, body, location, reason in (
+            (401,"","","http_401"), (403,"","","http_403"), (429,"","","http_429"),
+            (302,"","https://nid.naver.com/login?secret","login"),
+            (302,"","https://captcha.naver.com/verify","captcha"),
+            (200,'<script src="https://captcha.naver.com/a.js"></script>',"","captcha_reference"),
+            (200,"<input name='captcha'>","","captcha"),
+            (200,"<h1>서비스 이용이 제한되었습니다</h1>","","restriction_notice"),
+        ):
+            with self.subTest(reason=reason), PublicSession() as session:
+                r = response(url,body,code)
+                if location:
+                    r.headers["Location"]=location
+                with self.assertRaises(RequestException):
+                    session.observe(r)
+                self.assertTrue(session.blocked)
+                self.assertEqual(session.signal,reason)
+                self.assertFalse(session.responses)
+                with patch("socket.getaddrinfo") as dns, self.assertRaises(RequestException):
+                    session.send(Request("GET",url).prepare())
+                dns.assert_not_called()
+        with PublicSession() as session:
+            session.observe(response(url,"<div id='dic_area'>서비스 이용이 제한된 사건을 취재했다.</div>"))
+            self.assertFalse(session.blocked)
+
+    def test_denied_portal_does_not_fall_back_or_retry(self):
+        calls=[]
+        def get(session,url,**kwargs):
+            calls.append(url)
+            session.observe(response(url,"secret input",403))
+        with patch.object(PublicSession,"get",get), patch("qa.naver_web_shadow.replay") as replay:
+            with self.assertRaises(AccessRestricted) as raised:
+                verify(self.report,self.groups,DAY)
+            self.assertEqual(raised.exception.info,dict(stage="portal_article",signal="http_403",
+                                                         checked_before_stop=0,planned=1))
+            self.assertEqual(len(calls),1)
+            replay.assert_not_called()
+
+    def test_publisher_clock_and_signature_are_header_only(self):
+        from naver_web.adapter import labeled_time,header_reporters
+        from bs4 import BeautifulSoup
+        kw="http://www.kwangju.co.kr/article.php?aid=12"
+        html="<div class='Tline'><div class='read_time'>2026년 12월 27일(일) 21:30</div></div>"
+        self.assertEqual(labeled_time(BeautifulSoup(html,"html.parser"),kw),"2026-12-27 21:30")
+        self.assertIsNone(labeled_time(BeautifulSoup(html.replace("Tline","footer"),"html.parser"),kw))
+        self.assertIsNone(labeled_time(BeautifulSoup(html+html.replace("21:30","21:41"),"html.parser"),kw))
+        body="""<header class="article-view-header"><section class="article-head-info">
+          <div class="info-text"><ul class="no-bullet"><li>가나다 기자</li><li>승인 00:00</li></ul></div>
+          </section></header><div class="view-editors">다른이 기자</div>"""
+        soup=BeautifulSoup(body,"html.parser")
+        self.assertEqual(header_reporters(soup,"https://www.babytimes.co.kr/news/"),"가나다")
+        self.assertEqual(header_reporters(soup,"https://notbabytimes.co.kr/news/"),"")
 
     def test_rolling_selection_and_expired_budget(self):
         from naver_web.rolling import merge, summary

@@ -3,7 +3,7 @@ import argparse
 import csv
 import json
 import re
-from datetime import date
+from datetime import date, datetime, timedelta
 
 from .adapter import timestamp
 from .core import compare, fingerprints, matched_indices
@@ -53,6 +53,19 @@ def read_pilot(lines, target=None):
             or summary.get("state") != "complete" or summary.get("completed") != 20
             or summary.get("failed") != 0 or summary.get("skipped") != 0):
         raise ValueError("Incomplete search day")
+    if seen:
+        day = date.fromisoformat(summary["day"])
+        slots = summary.get("slots")
+        if (summary.get("closed") is not True or not isinstance(slots, list) or not slots
+                or not all(isinstance(s, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d", s)
+                           for s in slots)
+                or slots != sorted(set(slots))
+                or datetime.fromisoformat(slots[-1]).date() != day + timedelta(days=1)
+                or any(datetime.fromisoformat(s).date() not in (day, day+timedelta(days=1)) for s in slots)
+                or shadow.get("pending", {}).get("deferred")):
+            raise ValueError("Missing or incomplete closing verification")
+    elif "closed" in summary or "slots" in summary or "intraday" in summary:
+        raise ValueError("Missing tick framing")
     if (len(keys["latest"]) != summary["latest"] or len(keys["union"]) != summary["unique"]
             or (seen and len(keys["intraday"]) != summary["intraday"])):
         raise ValueError("Missing fingerprint block")
@@ -123,8 +136,13 @@ def audit(log, reference, count, target=None):
            "body": compare_verification(approved, keys["union"], shadow)}
     if "intraday" in keys:
         slots = [s for s in meta["slots"] if s.startswith(str(day) + "T")]
+        # Observed wall-clock windows only. A delayed or manual run does not
+        # prove that a particular scheduled event was dispatched.
+        observed = {datetime.fromisoformat(s).hour // 3 for s in slots}
+        missing = [f"{3*i:02d}-{3*i+3:02d}" for i in range(8) if i not in observed]
         out.update(closed=meta["closed"], slots=slots, reporters_found=shadow["reporters_found"],
-                   pending_reasons=shadow["pending"])
+                   pending_reasons=shadow["pending"], observed_windows=len(observed),
+                   unobserved_windows=missing, closing_slot=meta["slots"][-1])
         if not slots:
             out["intraday"] = None
     return out

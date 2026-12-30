@@ -3,14 +3,15 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 import io
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from naver_web.compare import audit
-from naver_web.core import KST, SearchError, run_day
-from naver_web.rolling import run, read_state, target_days, blank
+from naver_web.core import AccessRestricted, KST, SearchError, run_day
+from naver_web.rolling import run, read_state, target_days, blank, preflight, main
 from qa.test_naver_web import Q, QUERIES, CARD, U, N
 
 NOW = datetime(2026, 12, 26, 21, 53, tzinfo=KST)
@@ -163,3 +164,84 @@ class RollingTests(TestCase):
         check = Mock(side_effect=accepted)
         self.tick(NOW + timedelta(minutes=15), lambda d: discovery(d, 7), check)
         check.assert_called_once()
+
+    def test_blocked_verification_distinct_from_search_and_no_replay(self):
+        self.tick(NOW, lambda d: discovery(d, 1))
+        prior = read_state(self.path)["days"]
+        stop = Mock(side_effect=AccessRestricted("portal_article", "http_429", finished=0, planned=1))
+        log = self.tick(NOW, lambda d: discovery(d, 1, 2), stop, code=1)
+        self.assertIn('DISCOVERY_KEYS ', log)
+        self.assertIn('"checked_before_stop":0', log)
+        self.assertIn('"stage":"portal_article"', log)
+        self.assertNotIn("SUMMARY", log)
+        self.assertNotIn("END_TICK", log)
+        self.assertNotIn("example.org", log + self.path.read_text())
+        self.assertEqual(read_state(self.path)["days"], prior)
+        self.assertEqual(preflight(self.path), dict(state="blocked",error="previous_access_restriction",
+            day="2026-12-26",stage="portal_article",signal="http_429"))
+        fetch = Mock()
+        self.tick(NOW, fetch, code=1)
+        fetch.assert_not_called()
+
+    def test_search_refusal_retains_bounded_diagnostics(self):
+        page = Mock(side_effect=AccessRestricted("search_resource","http_403"))
+        verify = Mock()
+        log = self.tick(NOW, lambda day: run_day(page,day,QUERIES), verify, code=1)
+        page.assert_called_once()
+        verify.assert_not_called()
+        self.assertNotIn("DISCOVERY",log)
+        self.assertEqual(preflight(self.path)["signal"], "http_403")
+        self.assertNotIn("secret",str(AccessRestricted("secret","secret").info))
+
+    def test_preflight_never_turns_missing_history_into_permission(self):
+        self.assertEqual(preflight(self.path)["error"], "missing_state")
+        self.path.write_text("bad JSON")
+        self.assertEqual(preflight(self.path)["error"],"invalid_state")
+        self.path.write_text(json.dumps(blank()))
+        self.assertEqual(preflight(self.path)["error"],"empty_history")
+        self.tick(NOW, lambda d: discovery(d,1))
+        self.assertEqual(preflight(self.path),{"state":"ready"})
+        self.assertEqual(preflight(self.path,hold=True)["error"],"review_required")
+        state = read_state(self.path)
+        state["halted"] = True  # Cached by an older version, without a reason code.
+        self.path.write_text(json.dumps(state))
+        self.assertEqual(preflight(self.path),dict(state="blocked",error="previous_access_restriction"))
+        state["stop"] = dict(stage="portal_article",signal="private",day="2026-12-28")
+        self.path.write_text(json.dumps(state))
+        self.assertEqual(preflight(self.path)["error"],"invalid_state")
+
+    def test_guard_only_never_opens_browser(self):
+        output = self.path.with_suffix(".out")
+        with patch.dict(os.environ,{"GITHUB_ACTIONS":"true","GITHUB_OUTPUT":str(output),"PILOT_MODE":"hold"}), \
+                patch("sys.argv",["rolling","--preflight"]), patch("naver_web.rolling.STATE",self.path), \
+                patch("naver_web.rolling.run") as live, redirect_stdout(io.StringIO()):
+            self.assertEqual(main(),0)
+            self.assertIn("state=blocked",output.read_text())
+            with patch("sys.argv",["rolling"]):
+                self.assertEqual(main(),1)
+            live.assert_not_called()
+
+    def test_no_daily_rate_for_unclosed_or_truncated_run(self):
+        log = self.tick(NOW,lambda d:discovery(d,1))
+        for text in (log,"\n".join(log.splitlines()[1:-1]),"DISCOVERY {}"):
+            with self.assertRaises(ValueError):
+                audit(io.StringIO(text),io.StringIO(""),1,NOW.date())
+
+    def test_delayed_close_and_partial_day_are_explicit(self):
+        self.tick(NOW,lambda d:discovery(d,1))
+        delayed=NOW+timedelta(hours=12)
+        self.assertEqual(target_days(delayed,read_state(self.path)),[NOW.date(),delayed.date()])
+        log=self.tick(delayed,lambda d:discovery(d,1))
+        refs="날짜,기사 시각,기사 원문 링크,네이버 뉴스 링크\n"+f"{NOW.date()},{NOW.isoformat()},{U}1,\n"
+        result=audit(io.StringIO(log),io.StringIO(refs),1,NOW.date())
+        self.assertEqual(result["observed_windows"],1)
+        self.assertEqual(len(result["unobserved_windows"]),7)
+        self.assertEqual(result["closing_slot"],"2026-12-27T09:53")
+
+    def test_trial_boundary_excludes_unapproved_publication_days(self):
+        for start,expected in [("2026-12-27T01:00","2026-12-27"),("2027-01-25T04:30","2027-01-24")]:
+            fetch=Mock(side_effect=lambda d:discovery(d))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(run(datetime.fromisoformat(start).replace(tzinfo=KST),fetch,accepted,
+                                     self.path,trial=True),0)
+            self.assertEqual([str(x.args[0]) for x in fetch.call_args_list],[expected])
