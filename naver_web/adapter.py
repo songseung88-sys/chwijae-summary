@@ -36,11 +36,16 @@ HEADER_RULES = {
     "nongmin.com": (".view_cont .view_data .inr", "입력"),
     "newstomato.com": (".rn_sti_case .rn_sdate", ""),
     "kwangju.co.kr": (".Tline .read_time", ""),
+    "medigatenews.com": (".bbs_view_wrap .newsinfo p.update > span.date", "기사입력시간"),
 }
 
 
 def header_clock(text, label):
     """Read one local header clock, including Korean AM/PM and padded separators."""
+    # MEDI:GATE uses a two-digit year on the original entry and adjacent edit.
+    # Expand only the labelled input clock, never a generic short date.
+    if label == "기사입력시간":
+        text = re.sub(r"^(기사입력시간\s+)(?=\d{2}\.\d{2}\.\d{2}\s)", r"\g<1>20", text)
     prefix = (r"(?:기사\s*|최초\s*)?" + re.escape(label) + r"(?:일시|일|시간)?\s*[:：]?\s*"
               if label else "")
     match = re.match(

@@ -135,6 +135,114 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(len(calls),1)
             replay.assert_not_called()
 
+    def test_shared_script_is_not_itself_a_challenge_on_an_article(self):
+        from qa.naver_web_shadow import portal_signal
+        markup = ('<script src="https://captcha.naver.com/common.js"></script>'
+                  '<div id="dic_area">' + '취재를 종합하면 자동입력 방지에 대한 기사다. ' * 9 + '</div>')
+        url = CARD["naver_url"]
+        self.assertFalse(portal_signal(response(url, markup)))
+        for tag in ('<input name="captcha">', '<form action="/captcha"></form>',
+                    '<img src="https://captcha.naver.com/image">',
+                    '<iframe src="https://captcha.naver.com/challenge"></iframe>'):
+            self.assertEqual(portal_signal(response(url, markup + tag)), "captcha")
+        login = '<form action="https://nid.naver.com/login"><input type="password"></form>'
+        self.assertEqual(portal_signal(response(url, markup + login)), "login")
+        notice = '<h1>접근이 제한되었습니다</h1>'
+        self.assertEqual(portal_signal(response(url, markup + notice)), "restriction_notice")
+        for code in (401, 403, 429):
+            self.assertEqual(portal_signal(response(url, markup, code)), f"http_{code}")
+        self.assertEqual(portal_signal(response("https://nid.naver.com/", markup)), "login")
+        self.assertEqual(portal_signal(response("https://n.news.naver.com/", markup)), "captcha_reference")
+        self.assertEqual(portal_signal(response(url, markup.split(">취재")[0])), "captcha_reference")
+
+    def test_short_publisher_clock_never_uses_an_edit_or_footer(self):
+        from bs4 import BeautifulSoup
+        from naver_web.adapter import labeled_time
+        url = "https://www.medigatenews.com/news/123"
+        html = """<div class="bbs_view_wrap"><div class="newsinfo"><p class="update">
+          <span class="date">기사입력시간 26.12.26 08:15</span>
+          <span class="date">최종 업데이트 26.12.27 12:30</span></p></div></div>"""
+        self.assertEqual(labeled_time(BeautifulSoup(html, "html.parser"), url), "2026-12-26 08:15")
+        for invalid in (html.replace("기사입력시간", "수정"), html.replace("bbs_view_wrap", "footer"),
+                        html.replace("12.26", "02.30"), html + html.replace("08:15", "09:15")):
+            self.assertIsNone(labeled_time(BeautifulSoup(invalid, "html.parser"), url))
+
+    def test_publisher_paragraphs_must_match_flattened_article_text_and_counts(self):
+        from collector import main as collector
+        parts = ["취재를 종합하면 첫 문단입니다.", "두 번째 문단입니다. " * 70, "마지막 문단입니다. " * 70]
+        parts = [p.strip() for p in parts]
+        body = " ".join(parts)
+        html = ('<div class="bbs_view_wrap"><div class="content_print"><div class="contarea">'
+                + "<br><br>".join(parts) + "</div></div></div>")
+        for page, expected in ((html, parts), (html.replace("마지막", "수정"), [body])):
+            parsed = dict(body=body, paragraphs=[body], phrase_counts=collector.target_phrase_counts(body),
+                          phrase_contexts=collector.phrase_contexts([body]))
+            self.assertTrue(collector.suspicious_context(parsed))
+            with PublicSession() as session:
+                session.observe(response("https://www.medigatenews.com/news/123", page))
+                session.publication(parsed)
+            self.assertEqual(parsed["paragraphs"], expected)
+            self.assertEqual(parsed["phrase_contexts"], collector.phrase_contexts(expected))
+            self.assertEqual(parsed["phrase_counts"], collector.target_phrase_counts(body))
+
+    def test_publisher_credits_require_same_article_and_corroboration(self):
+        from bs4 import BeautifulSoup
+        from qa.naver_web_shadow import publisher_author
+        for url, content in (
+            ("https://www.newsis.com/view/123", """
+              <script type="application/ld+json">
+              {"@type":"NewsArticle","url":"https://www.newsis.com/view/123",
+               "author":[{"@type":"Person","name":"홍길동 인턴"}]}</script>
+              <div class="viewer"><article>[서울=뉴시스]홍길동 인턴 기자 = 기사</article></div>"""),
+            ("https://www.bloter.net/news/articleView.html?idxno=123", """
+              <meta property="og:article:author" content="홍길동 산업부장(부국장)">
+              <header class="article-view-header"><ul class="infomation">
+              <li><i>기자명</i> 홍길동 산업부장(부국장)</li></ul></header>"""),
+            ("https://www.dailymedi.com/news/news_view.php?wr_id=123", """
+              <meta property="og:article:author" content="홍길동">
+              <meta name="twitter:creator" content="홍길동">"""),
+        ):
+            html = f'<meta property="og:url" content="{url}">' + content
+            with self.subTest(url=url), PublicSession() as session, patch.object(session, "rendered_response") as js:
+                session.observe(response(url, html))
+                parsed = dict(ok=True, phrase_count=1)
+                if "newsis.com" in url:
+                    parsed.update(reporters="인턴", published_at="2026-12-26 08:00")
+                session.publication(parsed)
+                self.assertEqual(parsed.get("reporters"), "홍길동")
+                js.assert_not_called()
+                for invalid in (html.replace("123", "456", 1), html.replace("홍길동", "가나다", 1),
+                                html.replace("홍길동", "인턴"), html.replace("홍길동", "편집국")):
+                    self.assertEqual(publisher_author(BeautifulSoup(invalid, "html.parser"), url), "")
+
+    def test_publisher_only_replay_never_contacts_a_site_or_counts_a_refusal_as_empty(self):
+        from qa.naver_web_shadow import replay_publishers
+        url = "https://example.org/news?id=12"
+        body = ('<meta property="article:published_time" content="2026-12-26T08:00:00+09:00">'
+                '<meta name="author" content="홍길동"><h1>시험</h1>'
+                '<div id="articleBody"><p>취재를 종합하면 ' + '본문 검증을 위한 예시입니다. ' * 12 + '</p></div>')
+        pages = [(url + "&utm_source=test", response(url, body)),
+                 (url + "1", response(url + "1", "", 403)),
+                 (url + "2", None), (url + "3", response(url, body)),
+                 (url + "4", response(CARD["naver_url"], body)),
+                 (url + "5", response(url + "5", body.replace("12-26", "12-25")))]
+        with patch("socket.getaddrinfo") as dns, patch.object(PublicSession, "rendered_response") as js:
+            result = replay_publishers(DAY, pages)
+            dns.assert_not_called()
+            js.assert_not_called()
+        self.assertEqual(result["total"], 6)
+        self.assertEqual(result["accepted"], 1)
+        self.assertEqual(result["reporters_found"], 1)
+        self.assertEqual(result["by_source"], {"ORIGINAL": 1})
+        self.assertEqual(result["pending"], {"restricted": 1, "not_available": 1,
+                                             "article_mismatch": 2, "outside_day": 1})
+        self.assertEqual(result["state"], "needs_review")
+        self.assertNotIn("홍길동", str(result))
+        self.assertNotIn(url, str(result))
+        for invalid in ([], [(CARD["naver_url"], None)], [(url, None), (url + "&mtm_x=1", None)]):
+            with self.assertRaises(ValueError):
+                replay_publishers(DAY, invalid)
+
     def test_publisher_clock_and_signature_are_header_only(self):
         from naver_web.adapter import labeled_time,header_reporters
         from bs4 import BeautifulSoup

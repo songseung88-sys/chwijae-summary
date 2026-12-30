@@ -22,7 +22,7 @@ import requests
 from collector import main as collector
 from naver_web.adapter import HEADER_RULES, header_reporters, labeled_time, prepare, timestamp
 from naver_web.core import AccessRestricted, KST, SearchError, naver_id, original_key
-from naver_web.content import confirmed_absence, publisher_link, resolve_sources, selection, status
+from naver_web.content import confirmed_absence, publisher_link, resolve_sources, selection, status, usable
 from qa.test_collector_run_reliability import FakeDB
 
 
@@ -40,7 +40,7 @@ DENIALS = (401, 403, 429)
 
 
 def portal_signal(response):
-    """Never treat an ambiguous CAPTCHA reference as permission to continue."""
+    """Inspect a received response, never request a challenge or follow a login."""
     host = urlsplit(response.url).hostname
     if response.status_code in DENIALS:
         return f"http_{response.status_code}"
@@ -50,23 +50,95 @@ def portal_signal(response):
         target = urlsplit(urljoin(response.url, response.headers["Location"])).hostname
         if target in PORTAL_GATES:
             return PORTAL_GATES[target]
-    prefix = response.content[:20000].lower()
-    if b"captcha.naver.com" in prefix:
-        return "captcha_reference"
+    reference = b"captcha.naver.com" in response.content[:20000].lower()
     if response.status_code == 200:
-        # An interstitial can be returned as 200. Do not match article copy.
         soup = BeautifulSoup(response.content, "html.parser")
-        if soup.select_one('iframe[src*="captcha"], input[name="captcha"]'):
+        if soup.select_one('iframe[src*="captcha" i], input[name="captcha" i], '
+                           'form[action*="captcha" i], img[src*="captcha.naver.com" i]'):
             return "captcha"
-        if not soup.select_one("#dic_area, #newsct_article"):
-            if re.search(r"자동입력 방지|비정상적인 접근|서비스 이용이 제한|접근이 제한|"
-                         r"자동화된 요청|unusual traffic|access denied", soup.get_text(" ", strip=True)[:1200], re.I):
-                return "restriction_notice"
-    return ""
+        if soup.select_one('form[action*="nid.naver.com" i] input[type="password" i]'):
+            return "login"
+        # Inspect notices outside the article. An article can itself report
+        # on bot protection, and ordinary pages can load a shared script.
+        article = soup.select_one("#dic_area") or soup.select_one("#newsct_article")
+        valid_text = False
+        if article is not None:
+            article.extract()
+            valid_text = bool(naver_id(response.url) and len(article.get_text(" ", strip=True)) >= 140)
+        if re.search(r"자동입력 방지|비정상적인 접근|서비스 이용이 제한|접근이 제한|"
+                     r"자동화된 요청|unusual traffic|access denied", soup.get_text(" ", strip=True)[:1200], re.I):
+            return "restriction_notice"
+        if valid_text:
+            return ""
+    return "captcha_reference" if reference else ""
 
 
 def host_key(host):
     return hashlib.sha256(host.lower().removeprefix("www.").encode()).hexdigest()[:32]
+
+
+def publisher_author(soup, url):
+    """Fill a missing byline only when two article-specific signals agree."""
+    host = (urlsplit(url).hostname or "").removeprefix("www.")
+    if host not in {"newsis.com", "bloter.net", "dailymedi.com"}:
+        return ""
+
+    def single(selector):
+        values = {(tag.get("content") or "").strip() for tag in soup.select(selector)}
+        return values.pop() if len(values) == 1 else ""
+
+    if single('meta[property="og:url"]') != original_key(url):
+        return ""
+    if host == "newsis.com":
+        data = collector.news_jsonld(soup)
+        authors = data.get("author")
+        if (data.get("url") != original_key(url) or not isinstance(authors, list)
+                or len(authors) != 1 or not isinstance(authors[0], dict)
+                or authors[0].get("@type") != "Person"):
+            return ""
+        # The role "인턴" can otherwise be mistaken for a two-letter name.
+        match = re.fullmatch(r"([가-힣]{2,4})\s+인턴", str(authors[0].get("name", "")))
+        article = soup.select_one(".viewer > article")
+        if not match or not article:
+            return ""
+        name = match[1]
+        lead = " ".join(article.stripped_strings)[:600]
+        if not re.search(r"\[[^\[\]]{1,20}=뉴시스\]\s*" + name + r"\s+인턴\s*기자\s*=", lead):
+            return ""
+    elif host == "bloter.net":
+        signature = single('meta[property="og:article:author"]')
+        match = re.fullmatch(r"([가-힣]{2,4})\s+[가-힣]{1,8}부장(?:\(부국장\))?", signature)
+        lines = soup.select("header.article-view-header ul.infomation > li")
+        if not match or not any(" ".join(tag.stripped_strings) == "기자명 " + signature for tag in lines):
+            return ""
+        name = match[1]
+    else:
+        name = single('meta[property="og:article:author"]')
+        if name != single('meta[name="twitter:creator"]'):
+            return ""
+    if (not re.fullmatch("[가-힣]{2,4}", name) or name.endswith("팀")
+            or name in {"인턴", "취재", "사진", "기자", "편집부", "편집국", "관리자", "뉴시스", "블로터", "데일리메디"}):
+        return ""
+    return name
+
+
+def restore_medigate_paragraphs(soup, parsed):
+    """Replace a flattened share field only when the visible article is the same text."""
+    nodes = soup.select(".bbs_view_wrap .content_print .contarea")
+    if len(nodes) != 1 or not parsed.get("body") or not collector.suspicious_context(parsed):
+        return
+    for br in nodes[0].select("br"):
+        br.replace_with("\n")
+    parts = [collector.clean_text(line) for line in nodes[0].get_text().splitlines()]
+    parts = [line for line in parts if line]
+    if " ".join(parts) != parsed["body"]:
+        return
+    body = "\n".join(parts)
+    contexts = collector.phrase_contexts(parts)
+    if (collector.target_phrase_counts(body) == parsed.get("phrase_counts")
+            and not collector.suspicious_context({"phrase_contexts": contexts})):
+        parsed.update(body=body, paragraphs=parts, phrase_contexts=contexts,
+                      secondary=collector.secondary_counts(body))
 
 
 def portal_metadata(soup, url):
@@ -238,14 +310,20 @@ class PublicSession(requests.Session):
             return metadata
         response = self.responses[-1]
         host = (urlsplit(response.url).hostname or "").removeprefix("www.")
+        if not naver and host == "newsis.com" and parsed.get("reporters") == "인턴":
+            parsed["reporters"] = ""
         if (not naver and timestamp(metadata) and parsed.get("reporters")
                 and host not in RENDER_HEADERS and host not in HEADER_RULES):
             return metadata
         soup = BeautifulSoup(response.text, "html.parser")
         names = header_reporters(soup, response.url)
-        if (not naver and host in BYLINE_HEADERS and parsed.get("ok") and parsed.get("phrase_count")
+        if not naver and host == "medigatenews.com":
+            restore_medigate_paragraphs(soup, parsed)
+        if (not naver and parsed.get("ok") and parsed.get("phrase_count")
                 and not names and not parsed.get("reporters")):
-            names = self.supplement_byline(response, host)
+            names = publisher_author(soup, response.url)
+            if not names and host in BYLINE_HEADERS:
+                names = self.supplement_byline(response, host)
         if names and (not parsed.get("reporters") or naver):
             parsed["reporters"] = names
         if naver:
@@ -316,6 +394,69 @@ def replay(candidates, day, originals, copies):
                 by_source=dict(Counter(d["final_source"] for d in docs)),
                 phrase_totals=[sum(d["phrase_counts"][p] for d in accepted)
                                for p in collector.TARGET_PHRASES])
+
+
+def _publisher_key(url):
+    """Accept only same-article responses. Preserve IDs and the full query except campaign tags."""
+    if not isinstance(url, str):
+        raise ValueError("Invalid publisher URL")
+    parts = urlsplit(original_key(url))
+    host = (parts.hostname or "").lower().rstrip(".").removeprefix("www.")
+    if (not host or parts.scheme not in ("http", "https") or parts.username is not None
+            or parts.password is not None or parts.port is not None
+            or host == "naver.com" or host.endswith(".naver.com")):
+        raise ValueError("Invalid publisher URL")
+    return parts._replace(netloc=host).geturl()
+
+
+def replay_publishers(day, pages):
+    """Check independent (original URL, saved response or None) pairs offline.
+
+    This is a known-link coverage check. It has no search result, cache or
+    recovery rate and cannot clear the scheduled portal stop.
+    """
+    seen, originals, candidates, pending = set(), {}, [], {}
+    with PublicSession() as session, \
+            patch.object(session, "supplement_byline", return_value=""), \
+            patch.object(collector, "cpbc_public_article", return_value=None), \
+            patch.object(requests.Session, "send", side_effect=AssertionError("offline only")):
+        for index, (url, response) in enumerate(pages):
+            key = _publisher_key(url)
+            if key in seen:
+                raise ValueError("Duplicate publisher URL")
+            seen.add(key)
+            if response is None or response.status_code != 200:
+                pending[index] = ("restricted" if response is not None and response.status_code in DENIALS
+                                  else "not_available")
+                continue
+            try:
+                same = key == _publisher_key(response.url)
+            except ValueError:
+                same = False
+            if not same:
+                pending[index] = "article_mismatch"
+                continue
+            with patch.object(collector.session, "get", side_effect=[response]):
+                parsed = usable(collector.parse_original(url))
+            if not parsed.get("ok"):
+                pending[index] = status(parsed)
+                continue
+            session.responses = [response]
+            stamp = timestamp(session.publication(parsed))
+            if not stamp or stamp.date() != day:
+                pending[index] = "outside_day" if stamp else "unverified_time"
+                continue
+            primary = original_key(url)
+            originals[primary] = parsed
+            candidates.append(dict(original_url=primary, naver_url="", observation_index=index,
+                                   api_title=parsed.get("title", ""), api_description="",
+                                   api_pubdate=stamp.isoformat()))
+        if not seen:
+            raise ValueError("Missing publisher sample")
+        result = replay(candidates, day, originals, {})
+    result.update(scope="known_publishers", total=len(seen), pending=dict(Counter(pending.values())),
+                  state="needs_review" if pending or result["rejected"] else "complete")
+    return result
 
 
 def verify(report, groups, day, *, selected=None, restricted=None, deadline=None):
