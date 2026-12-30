@@ -23,6 +23,7 @@ from collector import main as collector
 from naver_web.adapter import HEADER_RULES, header_reporters, labeled_time, prepare, timestamp
 from naver_web.core import AccessRestricted, KST, SearchError, naver_id, original_key
 from naver_web.content import confirmed_absence, publisher_link, resolve_sources, selection, status, usable
+from naver_web.publisher import DENIALS, RUNNER_RESTRICTIONS, publisher_key, publisher_signal, same_article
 from qa.test_collector_run_reliability import FakeDB
 
 
@@ -32,11 +33,7 @@ RENDER_HEADERS = {
     "biz.chosun.com": ".article-dateline .inputDate",
 }
 BYLINE_HEADERS = {"dailymedi.com": "#reporterBox .report"}
-# Restricted responses observed in the isolated GitHub runner. Do not retry
-# those publishers from the pilot. This list is not used by the production job.
-RUNNER_RESTRICTIONS = {"kukinews.com", "news1.kr", "businesspost.co.kr", "dealsite.co.kr"}
 PORTAL_GATES = {"nid.naver.com": "login", "captcha.naver.com": "captcha"}
-DENIALS = (401, 403, 429)
 
 
 def portal_signal(response):
@@ -80,7 +77,8 @@ def host_key(host):
 def publisher_author(soup, url):
     """Fill a missing byline only when two article-specific signals agree."""
     host = (urlsplit(url).hostname or "").removeprefix("www.")
-    if host not in {"newsis.com", "bloter.net", "dailymedi.com"}:
+    if host not in {"newsis.com", "bloter.net", "dailymedi.com", "dynews.co.kr",
+                    "babytimes.co.kr", "headlinejeju.co.kr"}:
         return ""
 
     def single(selector):
@@ -112,12 +110,32 @@ def publisher_author(soup, url):
         if not match or not any(" ".join(tag.stripped_strings) == "기자명 " + signature for tag in lines):
             return ""
         name = match[1]
+    elif host in {"dynews.co.kr", "babytimes.co.kr", "headlinejeju.co.kr"}:
+        signature = single('meta[property="og:article:author"]')
+        if not signature or signature != single('meta[name="twitter:creator"]'):
+            return ""
+        if host == "dynews.co.kr":
+            selector = "header.article-view-header ul.infomation > li:first-child"
+            credit = "기자명 " + signature
+            match = re.fullmatch(r"([가-힣]{2,4})(?:\s+기자)?", signature)
+        else:
+            selector = "header.article-view-header .info-text ul.no-bullet > li:first-child"
+            credit = signature
+            match = re.fullmatch(r"([가-힣]{2,4})\s+(?:대기자|기자)", signature)
+        lines = soup.select(selector)
+        if not match or len(lines) != 1:
+            return ""
+        shown = " ".join(lines[0].stripped_strings)
+        if re.sub(r"\s+[\w.+-]+@[\w.-]+$", "", shown) != credit:
+            return ""
+        name = match[1]
     else:
         name = single('meta[property="og:article:author"]')
         if name != single('meta[name="twitter:creator"]'):
             return ""
     if (not re.fullmatch("[가-힣]{2,4}", name) or name.endswith("팀")
-            or name in {"인턴", "취재", "사진", "기자", "편집부", "편집국", "관리자", "뉴시스", "블로터", "데일리메디"}):
+            or name in {"인턴", "취재", "사진", "기자", "편집부", "편집국", "관리자", "뉴시스", "블로터",
+                        "데일리메디", "동양일보", "공동", "대기자", "제보", "광고"}):
         return ""
     return name
 
@@ -275,7 +293,7 @@ class PublicSession(requests.Session):
             signal = portal_signal(response)
             if signal:
                 self.portal_restricted(signal)
-        elif response.status_code in DENIALS:
+        elif publisher_signal(response):
             self.publisher_restricted(host)
         if response.status_code == 200:
             self.responses.append(response)
@@ -396,19 +414,6 @@ def replay(candidates, day, originals, copies):
                                for p in collector.TARGET_PHRASES])
 
 
-def _publisher_key(url):
-    """Accept only same-article responses. Preserve IDs and the full query except campaign tags."""
-    if not isinstance(url, str):
-        raise ValueError("Invalid publisher URL")
-    parts = urlsplit(original_key(url))
-    host = (parts.hostname or "").lower().rstrip(".").removeprefix("www.")
-    if (not host or parts.scheme not in ("http", "https") or parts.username is not None
-            or parts.password is not None or parts.port is not None
-            or host == "naver.com" or host.endswith(".naver.com")):
-        raise ValueError("Invalid publisher URL")
-    return parts._replace(netloc=host).geturl()
-
-
 def replay_publishers(day, pages):
     """Check independent (original URL, saved response or None) pairs offline.
 
@@ -416,12 +421,13 @@ def replay_publishers(day, pages):
     recovery rate and cannot clear the scheduled portal stop.
     """
     seen, originals, candidates, pending = set(), {}, [], {}
+    verified_bodies = 0
     with PublicSession() as session, \
             patch.object(session, "supplement_byline", return_value=""), \
             patch.object(collector, "cpbc_public_article", return_value=None), \
             patch.object(requests.Session, "send", side_effect=AssertionError("offline only")):
         for index, (url, response) in enumerate(pages):
-            key = _publisher_key(url)
+            key = publisher_key(url)
             if key in seen:
                 raise ValueError("Duplicate publisher URL")
             seen.add(key)
@@ -429,12 +435,12 @@ def replay_publishers(day, pages):
                 pending[index] = ("restricted" if response is not None and response.status_code in DENIALS
                                   else "not_available")
                 continue
-            try:
-                same = key == _publisher_key(response.url)
-            except ValueError:
-                same = False
-            if not same:
+            if not same_article(url, response.url):
                 pending[index] = "article_mismatch"
+                continue
+            signal = publisher_signal(response)
+            if signal:
+                pending[index] = signal
                 continue
             with patch.object(collector.session, "get", side_effect=[response]):
                 parsed = usable(collector.parse_original(url))
@@ -443,6 +449,10 @@ def replay_publishers(day, pages):
                 continue
             session.responses = [response]
             stamp = timestamp(session.publication(parsed))
+            if collector.suspicious_context(parsed):
+                pending[index] = "context_unverified"
+                continue
+            verified_bodies += 1
             if not stamp or stamp.date() != day:
                 pending[index] = "outside_day" if stamp else "unverified_time"
                 continue
@@ -454,7 +464,8 @@ def replay_publishers(day, pages):
         if not seen:
             raise ValueError("Missing publisher sample")
         result = replay(candidates, day, originals, {})
-    result.update(scope="known_publishers", total=len(seen), pending=dict(Counter(pending.values())),
+    result.update(scope="known_publishers", total=len(seen), verified_bodies=verified_bodies,
+                  pending=dict(Counter(pending.values())),
                   state="needs_review" if pending or result["rejected"] else "complete")
     return result
 

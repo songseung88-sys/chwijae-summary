@@ -231,6 +231,7 @@ class HandoffTests(unittest.TestCase):
             dns.assert_not_called()
             js.assert_not_called()
         self.assertEqual(result["total"], 6)
+        self.assertEqual(result["verified_bodies"], 2)
         self.assertEqual(result["accepted"], 1)
         self.assertEqual(result["reporters_found"], 1)
         self.assertEqual(result["by_source"], {"ORIGINAL": 1})
@@ -645,3 +646,145 @@ class PublisherFallbackTests(unittest.TestCase):
                      "가"*200, "취재를 종합하면" + "가"*42000):
             valid, code = env["body_quality"]({"body": body})
             self.assertEqual(body_problem({"body": body}), code)
+
+
+class PublisherOnlyTests(unittest.TestCase):
+    URL = "https://www.example.org/news/articleView.html?idxno=123"
+    ARTICLE = ('<meta property="og:url" content="' + URL + '">'
+               '<meta property="article:published_time" content="2026-12-26T08:00:00+09:00">'
+               '<div id="article-view-content-div"><p>취재를 종합하면 ' + "공개 본문입니다. " * 24 + '</p></div>')
+    REPLY = ('<article id="reply" class="article-reply"><div id="reply-modal">'
+             '<div class="reply-login"><div id="nomember-info"><input name="captcha">'
+             '</div></div></div></article>')
+    ALLOW = "User-agent: *\nDisallow: /admin/"
+
+    def test_optional_reply_is_not_an_article_gate(self):
+        from naver_web.publisher import publisher_signal
+        page = self.ARTICLE + self.REPLY
+        self.assertEqual(publisher_signal(response(self.URL, page)), "")
+        for text in (self.REPLY, page.replace("123", "456"), page.replace("reply-modal", "login"),
+                     page + '<iframe src="/captcha/">', page + '<input name="captcha">',
+                     page.replace("공개 본문입니다.", "")):
+            self.assertEqual(publisher_signal(response(self.URL, text)), "captcha")
+        self.assertEqual(publisher_signal(response(self.URL, page + "<p>접근이 제한되었습니다</p>")),
+                         "restriction_notice")
+        self.assertEqual(publisher_signal(response(self.URL, page, 429)), "restricted")
+
+    def test_sedaily_alert_is_scoped_and_does_not_cancel_a_real_gate(self):
+        from naver_web.publisher import publisher_signal
+        url = "https://www.sedaily.com/article/123"
+        page = ('<div class="alarm-box"><div class="alarm-content"><div class="alarm-login">'
+                '<p>알림서비스는 로그인 후 이용 가능합니다</p></div></div></div>'
+                '<div id="article-body" class="view">' + "취재를 종합하면 해당 문구가 있습니다. " * 9 + "</div>")
+        self.assertEqual(publisher_signal(response(url, page)), "")
+        for html in (page.replace("alarm-box", "paywall"), page + "<p>로그인 후 열람 가능합니다</p>",
+                     page.replace("article-body", "short")):
+            self.assertEqual(publisher_signal(response(url, html)), "restriction_notice")
+
+    def test_same_article_only_preserves_data_and_domains(self):
+        from naver_web.publisher import same_article
+        sbs = "https://biz.sbs.co.kr/article_hub/20000000001?division=NAVER"
+        seoul = "https://www.seoul.co.kr/news/publicnews/local/2026/12/26/20261226000001?wlog_tag3=naver"
+        go = "https://go.seoul.co.kr/news/newsView.php?id=20261226000001&wlog_tag3=naver"
+        for a, b in ((sbs, sbs.replace("article_hub", "article")), (seoul, go)):
+            self.assertTrue(same_article(a, b))
+            self.assertFalse(same_article(a, b.replace("1?", "2?").replace("1&", "2&")))
+            self.assertFalse(same_article(a, b.replace("https:", "http:")))
+            self.assertFalse(same_article(a, b.replace(".kr/", ".kr.example.org/")))
+            self.assertFalse(same_article(a, b + "&ad=2"))
+        self.assertFalse(same_article(seoul.replace("12/26", "12/24"), go))
+        self.assertFalse(same_article(self.URL, CARD["naver_url"]))
+
+    def test_header_credit_requires_original_url_and_matching_metadata(self):
+        from bs4 import BeautifulSoup
+        from qa.naver_web_shadow import publisher_author
+        for host, raw, line in (("dynews.co.kr", "김한글", '<ul class="infomation"><li>기자명 김한글</li></ul>'),
+                                ("babytimes.co.kr", "김한글 대기자",
+                                 '<div class="info-text"><ul class="no-bullet"><li>김한글 대기자</li></ul></div>'),
+                                ("headlinejeju.co.kr", "김한글 기자", '<div class="info-text"><ul class="no-bullet">'
+                                 '<li>김한글 기자 <a>test@example.org</a></li></ul></div>')):
+            url = f"https://www.{host}/news/articleView.html?idxno=123"
+            html = (f'<meta property="og:url" content="{url}"><meta property="og:article:author" content="{raw}">'
+                    f'<meta name="twitter:creator" content="{raw}"><header class="article-view-header">{line}</header>')
+            self.assertEqual(publisher_author(BeautifulSoup(html, "html.parser"), url), "김한글")
+            for invalid in (html.replace("김한글", "편집국"), html.replace("김한글", "윤가상", 1),
+                            html.replace("123", "999"), html.replace("article-view-header", "footer")):
+                self.assertEqual(publisher_author(BeautifulSoup(invalid, "html.parser"), url), "")
+
+    def test_timeout_retry_once_and_cache_policy(self):
+        from qa.naver_web_publishers import PublisherReader
+        policy = response("https://www.example.org/robots.txt", self.ALLOW)
+        first = response(self.URL, self.ARTICLE + self.REPLY)
+        second = response(self.URL + "4", self.ARTICLE)
+        reader = PublisherReader(get=Mock(side_effect=[ReadTimeout(), policy, ReadTimeout(), first, second]))
+        with patch("time.sleep"):
+            self.assertIs(reader.read(first.url), first)
+            self.assertIs(reader.read(second.url), second)
+        self.assertEqual(reader.get.call_count, 5)
+        self.assertEqual(reader.stats["robots_timeout_retries"], 1)
+        self.assertEqual(reader.stats["article_timeout_retries"], 1)
+
+    def test_private_sample_keeps_unavailable_urls_in_denominator_and_omits_contents(self):
+        from qa.naver_web_publishers import PublisherReader, check_publishers
+        policy = response("https://www.example.org/robots.txt", self.ALLOW)
+        public = response(self.URL, self.ARTICLE + self.REPLY)
+        blocked = "https://www.news1.kr/articles/123456"
+        reader = PublisherReader(get=Mock(side_effect=[policy, public]))
+        with patch("time.sleep"), patch("socket.getaddrinfo") as dns:
+            result = check_publishers(DAY, [self.URL, blocked], reader=reader)
+        dns.assert_not_called()
+        self.assertEqual(reader.get.call_count, 2)
+        self.assertEqual((result["total"], result["verified_bodies"], result["accepted"]), (2, 1, 1))
+        self.assertEqual(result["fetch_errors"], {"restricted_host": 1})
+        self.assertEqual(result["state"], "needs_review")
+        self.assertNotIn("example.org", str(result))
+        self.assertNotIn("공개 본문", str(result))
+        self.assertNotIn("news1.kr", str(result))
+
+    def test_policy_errors_and_denials_stop_without_contacting_another_route(self):
+        from qa.naver_web_publishers import PublisherReader, Unavailable
+        robot = "https://www.example.org/robots.txt"
+        ok = response(robot, self.ALLOW)
+        for replies in ([ReadTimeout(), ReadTimeout()], [response(robot, "<html>redirect</html>")],
+                        [response(robot, "User-agent: *\nDisallow: /news/")], [response(robot, "", 403)],
+                        [ok, response(self.URL, self.REPLY)], [ok, response(self.URL, "", 401)],
+                        [ok, response(self.URL, "", 429)]):
+            reader = PublisherReader(get=Mock(side_effect=replies))
+            with patch("time.sleep"):
+                for url in (self.URL, self.URL + "7"):
+                    with self.assertRaises(Unavailable):
+                        reader.read(url)
+            self.assertEqual(reader.get.call_count, len(replies))
+        reader = PublisherReader(get=Mock())
+        for blocked in ("https://www.news1.kr/news/123", CARD["naver_url"], "https://nid.naver.com/login"):
+            with self.assertRaises(Unavailable):
+                reader.read(blocked)
+        reader.get.assert_not_called()
+
+    def test_redirect_target_needs_its_own_permission(self):
+        from qa.naver_web_publishers import PublisherReader, Unavailable
+        orig = "https://www.seoul.co.kr/news/publicnews/local/2026/12/26/20261226000001"
+        target = "https://go.seoul.co.kr/news/newsView.php?id=20261226000001"
+        redirect = response(orig, "", 302)
+        redirect.headers["Location"] = target
+        reader = PublisherReader(get=Mock(side_effect=[
+            response("https://www.seoul.co.kr/robots.txt", self.ALLOW), redirect,
+            response("https://go.seoul.co.kr/robots.txt", "User-agent: *\nDisallow: /")]))
+        with patch("time.sleep"), self.assertRaisesRegex(Unavailable, "robots_disallow"):
+            reader.read(orig)
+        self.assertEqual(reader.get.call_args.args[0], "https://go.seoul.co.kr/robots.txt")
+
+    def test_render_identified_public_shell_from_saved_document_only(self):
+        from qa.naver_web_publishers import PublisherReader
+        url = "https://www.chosun.com/news/123/"
+        root = "https://www.chosun.com/robots.txt"
+        script = "https://www.chosun.com/pf/dist/engine/react.js"
+        shell = f'<link rel="canonical" href="{url}"><article></article><script src="{script}"></script>'
+        js = response(script, 'document.querySelector("article").innerHTML = '
+                      '"<section class=article-body>" + "기사입니다. ".repeat(35) + "</section>";')
+        js.headers["Content-Type"] = "application/javascript"
+        reader = PublisherReader(get=Mock(side_effect=[response(root, self.ALLOW), response(url, shell), js]))
+        with patch("time.sleep"):
+            page = reader.read(url)
+        self.assertIn("기사입니다.", page.text)
+        self.assertEqual([call.args[0] for call in reader.get.call_args_list], [root, url, script])
