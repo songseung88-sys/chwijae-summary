@@ -17,11 +17,20 @@ concurrency:
   group: naver-web-read-only-pilot
   cancel-in-progress: false
 
+# This hold also covers a stale or missing cache. Never authorize network
+# access by falling back to a new ledger. Push events only inspect status.
+env:
+  PILOT_MODE: 'hold'
+  PILOT_REF: 'f6659b52753bedc3d1a09b55389419ef7e4db06e'
+
 jobs:
-  compare:
+  preflight:
     if: github.repository == 'songseung88-sys/chwijae-summary' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 4
+    outputs:
+      state: ${{ steps.guard.outputs.state }}
+      ledger: ${{ steps.ledger.outputs.cache-matched-key }}
     steps:
       - name: Limit live tests to the pre-change comparison period
         id: period
@@ -36,18 +45,10 @@ jobs:
       - uses: actions/checkout@v6
         if: steps.period.outputs.live == 'true'
         with:
-          ref: '5fef7a1c47f5ef0c37b7187ef0ecf67e90e4e6bc'
+          ref: ${{ env.PILOT_REF }}
           persist-credentials: false
-      - uses: actions/setup-python@v6
-        if: steps.period.outputs.live == 'true'
-        with:
-          python-version: '3.12'
-      - name: Install isolated collector dependencies
-        if: steps.period.outputs.live == 'true'
-        run: |
-          python -m pip install --quiet --only-binary=:all: -r naver_web/requirements.txt
-          python -m playwright install chromium --only-shell
       - name: Restore public fingerprints and verification statuses
+        id: ledger
         uses: actions/cache/restore@v5
         if: steps.period.outputs.live == 'true'
         with:
@@ -55,14 +56,54 @@ jobs:
           key: naver-shadow-20261227-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             naver-shadow-20261227-v1-
+      - name: Read stop flags without browser or article access
+        id: guard
+        if: steps.period.outputs.live == 'true'
+        run: python3 -S -m naver_web.rolling --preflight
+      - name: Report the status separately from collection
+        env:
+          STATE: ${{ steps.guard.outputs.state }}
+          REASON: ${{ steps.guard.outputs.reason }}
+        shell: bash
+        run: |
+          if [[ "$STATE" != "ready" ]]; then
+            echo "PILOT_HELD ${REASON:-trial_closed}"
+            echo "### 수집 보류" >> "$GITHUB_STEP_SUMMARY"
+            echo "상태 점검만 완료했습니다. 새 검색과 기사 검증은 실행하지 않았습니다. 사유는 ${REASON:-trial_closed} 입니다." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$GITHUB_EVENT_NAME" != "schedule" ]]; then
+            echo "예약 파일 점검만 완료했습니다. 수집은 실행하지 않았습니다." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  compare:
+    needs: preflight
+    if: github.event_name == 'schedule' && needs.preflight.outputs.state == 'ready' && needs.preflight.outputs.ledger != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.PILOT_REF }}
+          persist-credentials: false
+      - name: Restore the exact reviewed ledger
+        uses: actions/cache/restore@v5
+        with:
+          path: outputs/naver-pilot/state.json
+          key: ${{ needs.preflight.outputs.ledger }}
+          fail-on-cache-miss: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install isolated collector dependencies
+        run: |
+          python -m pip install --quiet --only-binary=:all: -r naver_web/requirements.txt
+          python -m playwright install chromium --only-shell
       - name: Scan public pages and verify the delta in memory
         id: tick
-        if: steps.period.outputs.live == 'true'
         run: /usr/bin/time -v python -u -m naver_web.rolling
       - name: Save only the fingerprint ledger and stop flags
         uses: actions/cache/save@v5
         if: >-
-          ${{ !cancelled() && steps.period.outputs.live == 'true' &&
+          ${{ !cancelled() &&
           (steps.tick.outcome == 'success' || steps.tick.outcome == 'failure') &&
           hashFiles('outputs/naver-pilot/state.json') != '' }}
         with:
