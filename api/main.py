@@ -228,6 +228,8 @@ def clean_category(value):
 
 PUBLISHER_DISPLAY_BY_DOMAIN = {
     "kgnews.co.kr": "경기신문",
+    "tvdaily.co.kr": "티브이데일리",
+    "kwangju.co.kr": "광주일보",
     "tvchosun.com": "TV조선",
     "ilyosisa.co.kr": "일요시사",
     "hankookilbo.com": "한국일보",
