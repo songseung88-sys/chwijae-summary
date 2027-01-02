@@ -6,9 +6,10 @@ on:
   push:
     branches: [main]
     paths: ['.github/workflows/naver-web-shadow.yml']
-  schedule:
-    - cron: '53 */3 27-31 12 *'
-    - cron: '53 */3 1-24 1 *'
+  # Three-hour trial paused. Keep the access hold in place for any future restart.
+  # schedule:
+  #   - cron: '53 */3 27-31 12 *'
+  #   - cron: '53 */3 1-24 1 *'
 
 permissions:
   contents: read
